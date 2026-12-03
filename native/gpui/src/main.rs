@@ -120,7 +120,14 @@ impl Backplane {
         cx.observe_window_activation(window,|this,window,cx|{
             // the window's active state as GPUI keeps it, for the KiCad tests (the Linux focus proxy must leave it right: embed_pointer_keys_e2e P4)
             if std::env::var_os("BACKPLANE_KICAD_DEBUG").is_some(){eprintln!("GPUI_LOG {}",serde_json::json!({"window_active":window.is_window_active()}));}
-            if window.is_window_active(){this.solidcraft_reclaim_if_popped(window,cx);}
+            if window.is_window_active(){
+                this.solidcraft_reclaim_if_popped(window,cx);
+                // resume paused cat animations and composer caret blink immediately on focus
+                for ent in this.screens.top_bounces.values().chain(this.screens.crew_bounces.values()).cloned().collect::<Vec<_>>() {
+                    ent.update(cx, |v, cx| if v.active { cx.notify(); });
+                }
+                this.input.update(cx, |_, cx| cx.notify());
+            }
             cx.notify()}).detach();
         // streamer mode as this device left it (on, or watching for a capture), before anything identifying is drawn twice
         cx.spawn(async move |weak,cx|{let _=weak.update(cx,|this,cx|this.streamer_apply(cx));}).detach();
@@ -252,7 +259,7 @@ impl Backplane {
             Event::Pick(info)=>{ let slot=self.screens.pick_slot.unwrap_or(0); let card=screens::plot::card(&info); let pv=self.screens.pv(slot); if pv.picked.is_some() { pv.card=card.clone(); } if let Some(c)=card { screens::plotview::cross_probe(self,slot,&c); } screens::plotview::report_state(self); cx.notify(); }
             Event::Probe(slot,m) if slot>=3=>{ screens::plotview::frame_on(self,slot-3,&m); cx.notify(); }
             Event::Probe(slot,m)=>{ eprintln!("GPUI_LOG {}",serde_json::json!({"event":"probe_lit","slot":slot,"n":m.len()})); let pv=self.screens.pv(slot); if pv.lit.len()<20000 { pv.lit.extend(m); } cx.notify(); }
-            Event::Status(s)=>{let back=s!=self.status;if s!=self.status {eprintln!("GPUI_LOG {}",serde_json::json!({"status":s})); /* always-on dictation: the hub says whether it is wanted here */ if s=="Connected" {let _=self.tx.try_send(Command::Rpc("bots.voice".into(),screens::settings::Secret(serde_json::json!({"op":"always"})),"voice"));}}self.status=s;if self.status=="Connected"{/* (every shown view says Connected: while setup is up its refusal stays until the person presses something there, or it would be gone before it was read) */ if hub::clears_on_connect(&self.error,self.data["tour"].is_object(),back){self.error.clear();}screens::hubbar::connected(&mut self.screens.hubbar);self.send_unsent();}},
+            Event::Status(s)=>{let back=s!=self.status;if back {eprintln!("GPUI_LOG {}",serde_json::json!({"status":s})); /* always-on dictation: the hub says whether it is wanted here */ if s=="Connected" {let _=self.tx.try_send(Command::Rpc("bots.voice".into(),screens::settings::Secret(serde_json::json!({"op":"always"})),"voice"));}}self.status=s;let mut changed=back;if self.status=="Connected"{/* (every shown view says Connected: while setup is up its refusal stays until the person presses something there, or it would be gone before it was read) */ if !self.error.is_empty() && hub::clears_on_connect(&self.error,self.data["tour"].is_object(),back){self.error.clear();changed=true;}if screens::hubbar::connected(&mut self.screens.hubbar){changed=true;}self.send_unsent();}if !changed {if let Some((name,t0))=timed {perf::event(name,t0);}return;}},
             Event::Accepted if self.sent_wait.take().is_some()=>{self.voice_sent(cx);self.timeline_to_end();},
             Event::Accepted=>{self.input.update(cx,|input,cx|input.set(String::new(),cx));let _=self.tx.try_send(Command::Draft(String::new())); /* a /give keeps its text in the hub until it took it: the box is empty now, so is that copy */ self.drafts.remove(&self.selected);self.screens.drafts.set(&self.selected,"");self.voice_sent(cx);self.timeline_to_end();}, // (the file too: the box's own change comes after the map entry is gone, and would not clear it)
             Event::Older(cursor,page)=>self.older_landed(cursor,page,cx),

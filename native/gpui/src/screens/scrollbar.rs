@@ -93,6 +93,11 @@ pub fn bar(key: &'static str, src: Src, light: bool) -> AnyElement {
             window.paint_quad(gpui::fill(Bounds::new(point(x, b.origin.y + px(top)), gpui::size(px(WIDTH), px(h))), fill));
             window.set_cursor_style(CursorStyle::Arrow, &hitbox);
             let y0 = f32::from(b.origin.y);
+            let owner = window.try_current_view();
+            let repaint = move |window: &mut gpui::Window, cx: &mut gpui::App| match owner {
+                Some(v) => cx.notify(v),
+                None => window.refresh(),
+            };
             // press: on the thumb it is taken; above or below it, a page that way
             let (s, hb) = (src.clone(), hitbox.clone());
             window.on_mouse_event(move |e: &MouseDownEvent, phase, window, cx| {
@@ -106,15 +111,15 @@ pub fn bar(key: &'static str, src: Src, light: bool) -> AnyElement {
                 } else {
                     s.set(page(off, track_h, max, if y < top { -1 } else { 1 }));
                 }
-                window.refresh();
+                repaint(window, cx);
             });
             // the pointer over the strip or not: drawn again only when that changes
             let hb = hitbox.clone();
-            window.on_mouse_event(move |_: &MouseMoveEvent, phase, window, _| {
-                if phase == DispatchPhase::Bubble && hb.is_hovered(window) != hovered { window.refresh(); }
+            window.on_mouse_event(move |_: &MouseMoveEvent, phase, window, cx| {
+                if phase == DispatchPhase::Bubble && hb.is_hovered(window) != hovered { repaint(window, cx); }
             });
-            window.on_mouse_event(move |e: &MouseUpEvent, phase, window, _| {
-                if phase == DispatchPhase::Capture && e.button == MouseButton::Left && end_drag() { window.refresh(); }
+            window.on_mouse_event(move |e: &MouseUpEvent, phase, window, cx| {
+                if phase == DispatchPhase::Capture && e.button == MouseButton::Left && end_drag() { repaint(window, cx); }
             });
             if held_now {
                 let s = src.clone();
@@ -123,7 +128,7 @@ pub fn bar(key: &'static str, src: Src, light: bool) -> AnyElement {
                     let Some(grab) = DRAG.with(|d| d.borrow().as_ref().filter(|d| d.key == key).map(|d| d.grab)) else { return };
                     cx.stop_propagation();
                     let o = offset_for_thumb_top(track_h, max, f32::from(e.position.y) - y0 - grab);
-                    if (o - s.offset()).abs() >= 0.5 { s.set(o); window.refresh(); }
+                    if (o - s.offset()).abs() >= 0.5 { s.set(o); repaint(window, cx); }
                 });
             }
         },

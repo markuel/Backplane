@@ -351,6 +351,7 @@ impl Cats {
 pub const CAT_STEP: std::time::Duration = std::time::Duration::from_millis(33);
 /// Ask the view a moving cat is drawn in to draw again in CAT_STEP; one wait per view, however many cats it has.
 fn cat_tick(window: &mut Window, cx: &mut App) {
+    if !window.is_window_active() && !rects_on() { return }
     thread_local! { static WAITING: std::cell::RefCell<std::collections::HashSet<Option<EntityId>>> = Default::default(); }
     let view = window.try_current_view();
     if !WAITING.with(|w| w.borrow_mut().insert(view)) { return }
@@ -369,6 +370,13 @@ pub fn cat(rig: Option<Arc<Rig>>, mood: &str, size: f32, started: std::time::Ins
 }
 /// A cat, `size` px square, shifted vertically by `dy_px` inside its canvas (no layout shift).
 pub fn cat_with_dy(rig: Option<Arc<Rig>>, mood: &str, size: f32, started: std::time::Instant, name: String, dy_px: f32) -> AnyElement {
+    cat_canvas(rig, mood, size, started, name, dy_px, true)
+}
+/// Same as [`cat_with_dy`], for an isolated entity (e.g. `BounceCat`) that already schedules its own `CAT_STEP` timer.
+pub fn cat_with_dy_driven(rig: Option<Arc<Rig>>, mood: &str, size: f32, started: std::time::Instant, name: String, dy_px: f32) -> AnyElement {
+    cat_canvas(rig, mood, size, started, name, dy_px, false)
+}
+fn cat_canvas(rig: Option<Arc<Rig>>, mood: &str, size: f32, started: std::time::Instant, name: String, dy_px: f32, auto_tick: bool) -> AnyElement {
     let away = mood == "away";
     match rig {
         Some(rig) => canvas(|_, _, _| (), move |b: Bounds<Pixels>, _, window: &mut Window, cx| {
@@ -376,7 +384,7 @@ pub fn cat_with_dy(rig: Option<Arc<Rig>>, mood: &str, size: f32, started: std::t
             let ms = if rig.moving { started.elapsed().as_secs_f32() * 1000.0 } else { 0.0 };
             let fx = Fx { dy: dy_px * (64.0 / size.max(1.0)), ..Fx::NONE };
             paint_cat_fx(window, b, &rig, ms, size, if away { 0.5 } else { 1.0 }, fx);
-            if rig.moving { cat_tick(window, cx); }
+            if auto_tick && rig.moving { cat_tick(window, cx); }
         }).size(px(size)).into_any_element(),
         None => div().size(px(size)).into_any_element(),
     }
