@@ -49,6 +49,10 @@ pub(crate) fn note_token(mood: &str) -> &'static str { match bot_tag_tone(mood) 
 /// Whether a bot currently needs the person's attention (approval/question or failure, matching the hub's `wants` mood).
 pub fn bot_needs_attention(mood: &str) -> bool { bot_tag_tone(mood) == TagTone::Wants }
 
+/// Whether a bot's avatar animates (either bouncing for attention or running a moving rig such as `work`/`think`/`talk`).
+/// Any animating avatar must live in an isolated `BounceCat` entity so its 30 Hz timer never notifies `Backplane` and invalidates cached `Part`s.
+pub fn bot_animates(mood: &str, rig_moving: bool) -> bool { bot_needs_attention(mood) || rig_moving }
+
 /// Gentle "needs you" cat hop: ~2.5 px soft upward bounce over the first 45% of a calm 1.6 s cycle, resting quietly the rest of the cycle.
 pub const BOUNCE_CYCLE_MS: f32 = 1600.0;
 pub const BOUNCE_HOP_FRAC: f32 = 0.45;
@@ -63,26 +67,27 @@ pub fn bounce_dy(elapsed: std::time::Duration) -> f32 {
     }
 }
 
-/// Self-contained GPUI view for a bouncing cat avatar when a bot needs attention.
+/// Self-contained GPUI view for an animating cat avatar (bouncing when a bot needs attention, or rig-animating in place when working/thinking/talking).
 /// Ticks at `art::CAT_STEP` by notifying ONLY itself (like `WorkingPulse`), so the sidebar and timeline never rebuild or re-layout.
-/// Dropped immediately (0% idle CPU, zero timers) when no bot needs attention.
+/// Dropped immediately (0% idle CPU, zero timers) when calm, and paused while the window is inactive.
 pub struct BounceCat {
     pub rig: Option<std::sync::Arc<art::Rig>>,
     pub mood: String,
     pub size: f32,
     pub started: std::time::Instant,
     pub name: String,
+    pub bounce: bool,
     pub active: bool,
     ticking: bool,
 }
 impl BounceCat {
-    pub fn new(rig: Option<std::sync::Arc<art::Rig>>, mood: String, size: f32, started: std::time::Instant, name: String) -> Self {
-        Self { rig, mood, size, started, name, active: true, ticking: false }
+    pub fn new(rig: Option<std::sync::Arc<art::Rig>>, mood: String, size: f32, started: std::time::Instant, name: String, bounce: bool) -> Self {
+        Self { rig, mood, size, started, name, bounce, active: true, ticking: false }
     }
 }
 impl Render for BounceCat {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        if self.active && !self.ticking {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.active && !self.ticking && (window.is_window_active() || crate::art::rects_on()) {
             self.ticking = true;
             cx.spawn(async move |this, cx| {
                 cx.background_executor().timer(art::CAT_STEP).await;
@@ -92,12 +97,12 @@ impl Render for BounceCat {
                 });
             }).detach();
         }
-        let dy = if self.active { bounce_dy(self.started.elapsed()) } else { 0.0 };
-        art::cat_with_dy(self.rig.clone(), &self.mood, self.size, self.started, self.name.clone(), dy)
+        let dy = if self.active && self.bounce { bounce_dy(self.started.elapsed()) } else { 0.0 };
+        art::cat_with_dy_driven(self.rig.clone(), &self.mood, self.size, self.started, self.name.clone(), dy)
     }
 }
 
-/// Renders a bot's cat: an isolated `BounceCat` entity when the bot needs attention (0% idle CPU when calm), or a plain `art::cat` otherwise.
+/// Renders a bot's cat: an isolated `BounceCat` entity whenever the cat animates (0% idle CPU when calm, never invalidates `Backplane`/`Part`s), or a plain static `art::cat` otherwise.
 pub(crate) fn bot_cat(
     bounces: &mut std::collections::HashMap<String, Entity<BounceCat>>,
     bounce_keys: &mut std::collections::HashSet<String>,
@@ -110,22 +115,28 @@ pub(crate) fn bot_cat(
     started: std::time::Instant,
     rect_name: String,
 ) -> AnyElement {
-    if !bot_needs_attention(mood) {
+    let bounce = bot_needs_attention(mood);
+    let rig_moving = rig.as_ref().is_some_and(|r| r.moving);
+    if !bot_animates(mood, rig_moving) {
         return art::cat(rig, mood, size, started, rect_name);
     }
     let key = format!("{slot}:{id}");
     bounce_keys.insert(key.clone());
     if let Some(existing) = bounces.get(&key).cloned() {
         existing.update(cx, |v, _| {
+            let started_bounce = bounce && !v.bounce;
             v.rig = rig;
             v.mood = mood.to_string();
             v.size = size;
             v.name = rect_name;
+            v.bounce = bounce;
+            if started_bounce { v.started = std::time::Instant::now(); }
             v.active = true;
         });
         existing.into_any_element()
     } else {
-        let ent = cx.new(|_| BounceCat::new(rig, mood.to_string(), size, std::time::Instant::now(), rect_name));
+        let anim_started = if bounce { std::time::Instant::now() } else { started };
+        let ent = cx.new(|_| BounceCat::new(rig, mood.to_string(), size, anim_started, rect_name, bounce));
         bounces.insert(key, ent.clone());
         ent.into_any_element()
     }
@@ -292,5 +303,10 @@ mod tests {
         assert_eq!(bounce_dy(Duration::from_millis(1600)), 0.0, "periodic at 1600ms");
         let peak2 = bounce_dy(Duration::from_millis(1960));
         assert!((peak2 - (-BOUNCE_AMPLITUDE_PX)).abs() < 0.05, "second cycle peaks the same");
+    }
+    #[test] fn moving_and_attention_cats_are_isolated_from_root_render() {
+        assert!(bot_animates("work", true) && bot_animates("think", true) && bot_animates("talk", true));
+        assert!(bot_animates("wait", true) && bot_animates("error", false));
+        for m in ["idle", "sleep", "away", ""] { assert!(!bot_animates(m, false), "{m}"); }
     }
 }

@@ -491,13 +491,14 @@ impl gpui::Element for Element_ {
         window.handle_input(&focus, ElementInputHandler::new(bounds, self.input.clone()), cx);
         let lh = window.line_height();
         let origin = point(bounds.left() - pre.scroll_x, bounds.top() - pre.scroll);
+        let active_focus = focus.is_focused(window) && (window.is_window_active() || crate::art::rects_on());
         window.with_content_mask(Some(ContentMask { bounds }), |window| {
             for q in pre.sel.drain(..) { window.paint_quad(q); }
             for r in &pre.rows { if let Some(l) = &r.line { let _ = l.paint(point(origin.x, origin.y + r.top), lh, TextAlign::Left, Some(bounds), window, cx); } }
-            if focus.is_focused(window) && self.input.read(cx).blink.shown() { for q in pre.carets.drain(..) { window.paint_quad(q); } }
+            if active_focus && self.input.read(cx).blink.shown() { for q in pre.carets.drain(..) { window.paint_quad(q); } }
         });
-        // the blink: solid after an edit or a move, then the platform's phases; one repaint per phase change, only while focused
-        let focused = focus.is_focused(window);
+        // the blink: solid after an edit or a move, then the platform's phases; one repaint per phase change, only while focused in an active window
+        let focused = active_focus;
         let sig = { let i = self.input.read(cx); super::blink::sig(&i.content, i.ed.head(), i.ed.selection().start) };
         let wait = self.input.update(cx, |i, _| { i.blink.seen(sig, focused); if focused && !i.blink.pending { let w = i.blink.wait(); if w.is_some() { i.blink.pending = true; } w } else { None } });
         if let Some(w) = wait {
