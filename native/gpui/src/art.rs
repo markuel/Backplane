@@ -225,13 +225,13 @@ pub fn paint_cat_fx(window: &mut Window, b: Bounds<Pixels>, rig: &Rig, ms: f32, 
             let (x, y) = (32. + (x - 32.) * fx.sx + fx.dx, 62. + (y - 62.) * fx.sy + fx.dy);
             point(o.x + px(x * s), o.y + px(y * s)) };
         if let Some(c) = p.fill {
-            let mut pb = PathBuilder::fill().with_style(PathStyle::Fill(FillOptions::even_odd().with_tolerance(0.02)));
+            let mut pb = PathBuilder::fill().with_style(PathStyle::Fill(FillOptions::even_odd().with_tolerance(0.15)));
             trace(&mut pb, &p.segs, 1.0, f);
             if let Ok(path) = pb.build() { window.paint_path(path, rgb_alpha(c, al)); }
         }
         if let Some(c) = p.stroke {
             let w = p.sw * s;
-            let mut pb = PathBuilder::stroke(px(w)).with_style(PathStyle::Stroke(StrokeOptions::default().with_line_width(w).with_line_cap(LineCap::Round).with_line_join(LineJoin::Round).with_tolerance(0.02)));
+            let mut pb = PathBuilder::stroke(px(w)).with_style(PathStyle::Stroke(StrokeOptions::default().with_line_width(w).with_line_cap(LineCap::Round).with_line_join(LineJoin::Round).with_tolerance(0.15)));
             trace(&mut pb, &p.segs, 1.0, f);
             if let Ok(path) = pb.build() { window.paint_path(path, rgb_alpha(c, al)); }
         }

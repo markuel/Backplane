@@ -1264,7 +1264,9 @@ impl SolidCraftPane {
             let interval = weak
                 .update(cx, |this, cx| {
                     this.tick(cx);
-                    if this.child_window().is_none()
+                    if !this.in_page && !this.keys {
+                        Duration::from_millis(250)
+                    } else if this.child_window().is_none()
                         && matches!(
                             this.info["state"].as_str(),
                             Some("starting" | "ready") | None
@@ -1272,7 +1274,7 @@ impl SolidCraftPane {
                     {
                         Duration::from_millis(25)
                     } else {
-                        Duration::from_millis(60)
+                        Duration::from_millis(100)
                     }
                 })
                 .ok();

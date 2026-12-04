@@ -207,50 +207,125 @@ impl Store {
     }
     /// A frame the client will not take (over its size limit): said, not left on Loading.
     /* i18n-ok: kept in English in the frame; viewer.rs draws it through trs */ pub fn too_big(&mut self, bytes: usize) { self.fail(String::new(), String::new(), &format!("This plot is {} MB, too large to show here.", bytes >> 20), Some(false)); }
+}
+/// One decoded reference in a 2D plot frame, ready to assemble on the UI thread without CBOR or varint work.
+#[derive(Debug)]
+pub enum DecodedChunkRef {
+    Held(usize),
+    Ready(Arc<Chunk>),
+    MissingHash,
+    Invalid,
+}
+
+/// Result of off-UI-thread CBOR + varint geometry decoding for a 2D plot frame.
+#[derive(Debug)]
+pub enum DecodedFrame {
+    Skip,
+    Undecodable,
+    None { key: String, fam: String, why: String, retryable: Option<bool> },
+    Plot {
+        key: String,
+        fam: String,
+        base: String,
+        bbox: [f32; 4],
+        edge: [f32; 4],
+        thick: f32,
+        note: String,
+        warn: bool,
+        refs: Vec<DecodedChunkRef>,
+    },
+}
+
+/// Decode a raw 2D plot CBOR frame (including varints and polygon triangulation) off the UI thread.
+pub fn decode_frame(bytes: &[u8]) -> DecodedFrame {
+    let Some(o) = decode(bytes) else { return DecodedFrame::Undecodable };
+    let key = o.get("key").and_then(C::text).unwrap_or("").to_string();
+    let fam = o.get("fam").and_then(C::text).filter(|s| !s.is_empty()).unwrap_or(&key).to_string();
+    // a 3D model rides the same socket; the mesh viewer is separate
+    if key.starts_with("2|") || key.starts_with("3|") || key.starts_with("4|") { return DecodedFrame::Skip; }
+    if let Some(why) = o.get("none").and_then(C::text) {
+        return DecodedFrame::None { key, fam, why: why.to_string(), retryable: o.get("retryable").and_then(C::bool) };
+    }
+    let none: Vec<C> = Vec::new();
+    let raw_refs = match o.get("cs") { Some(C::Arr(a)) => a, _ => &none };
+    let base = o.get("base").and_then(C::text).unwrap_or("").to_string();
+    let mut refs = Vec::with_capacity(raw_refs.len());
+    for r in raw_refs {
+        match r {
+            C::U(k) if *k >= 0 => refs.push(DecodedChunkRef::Held(*k as usize)),
+            C::Text(h) => match get_cached_chunk(h) {
+                Some(c) => refs.push(DecodedChunkRef::Ready(c)),
+                None => refs.push(DecodedChunkRef::MissingHash),
+            },
+            C::Map(_) => {
+                let ch = Arc::new(Chunk::decode(r));
+                if let Some(h) = r.get("h").and_then(C::text) { cache_chunk(h, &ch); }
+                refs.push(DecodedChunkRef::Ready(ch));
+            }
+            _ => refs.push(DecodedChunkRef::Invalid),
+        }
+    }
+    let four = |k: &str| -> [f32; 4] { match o.get(k) { Some(C::Arr(a)) if a.len() >= 4 => [0, 1, 2, 3].map(|i| a[i].int().unwrap_or(0) as f32), _ => [0.; 4] } };
+    DecodedFrame::Plot {
+        key,
+        fam,
+        base,
+        bbox: four("box"),
+        edge: four("edge"),
+        thick: o.get("thick").and_then(C::int).unwrap_or(1600) as f32,
+        note: o.get("note").and_then(C::text).unwrap_or("").to_string(),
+        warn: o.get("warn").and_then(C::int).unwrap_or(0) != 0,
+        refs,
+    }
+}
+
+impl Store {
+    /// Apply a pre-decoded 2D plot frame on the UI thread (fast pointer assembly only).
+    pub fn apply_decoded(&mut self, decoded: DecodedFrame) -> Result<(), &'static str> {
+        match decoded {
+            DecodedFrame::Skip => Ok(()),
+            DecodedFrame::Undecodable => {
+                /* i18n-ok: kept in English in the frame; viewer.rs draws it through trs */ self.fail(String::new(), String::new(), "The plot from the hub could not be read. Reopen the view to load it again.", Some(true));
+                Err("undecodable plot frame")
+            }
+            DecodedFrame::None { key, fam, why, retryable } => {
+                self.fail(key, fam, &why, retryable);
+                Ok(())
+            }
+            DecodedFrame::Plot { key, fam, base, bbox, edge, thick, note, warn, refs } => {
+                // `base` names the source this delta is against: held chunks of another source are not what its indexes mean; none named is the last source applied
+                let from = if base.is_empty() { self.held_key.clone() } else { base.clone() };
+                let held: Vec<Arc<Chunk>> = self.held.get(&from).cloned().unwrap_or_default();
+                let stale_base = !base.is_empty() && !self.held.contains_key(&base);
+                let mut cs: Vec<Arc<Chunk>> = Vec::with_capacity(refs.len());
+                for r in refs {
+                    match r {
+                        DecodedChunkRef::Held(k) if !stale_base && k < held.len() => cs.push(held[k].clone()),
+                        DecodedChunkRef::Ready(ch) => cs.push(ch),
+                        DecodedChunkRef::MissingHash => {
+                            /* i18n-ok: kept in English in the frame; viewer.rs draws it through trs */ self.fail(key, fam, "Invalid geometry reference. Retry to reload this view.", Some(true));
+                            return Err("missing cached chunk hash");
+                        }
+                        DecodedChunkRef::Held(_) | DecodedChunkRef::Invalid => {
+                            /* i18n-ok: kept in English in the frame; viewer.rs draws it through trs */ self.fail(key, fam, "Invalid geometry reference. Retry to reload this view.", Some(true));
+                            return Err("invalid geometry reference");
+                        }
+                    }
+                }
+                if self.held.len() >= MAX_SOURCES && !self.held.contains_key(&key) { self.held.clear(); self.frames.clear(); }
+                self.held.insert(key.clone(), cs.clone()); self.held_key = key.clone();
+                let f = Frame { key: key.clone(), fam, bbox, edge, thick, chunks: cs, none: String::new(), retryable: None, note, warn };
+                self.retrying.remove(&key);
+                self.frames.insert(key, f.clone()); self.frame = Some(f);
+                Ok(())
+            }
+        }
+    }
     /// The newest frame of the source named `key`.
     pub fn frame_for(&self, key: &str) -> Option<&Frame> { self.frames.get(key) }
     /// Apply one plot frame. Err names a frame that cannot be used; the store is then empty, as on the phones.
     pub fn receive(&mut self, bytes: &[u8]) -> Result<(), &'static str> {
-        /* i18n-ok: kept in English in the frame; viewer.rs draws it through trs */ let Some(o) = decode(bytes) else { self.fail(String::new(), String::new(), "The plot from the hub could not be read. Reopen the view to load it again.", Some(true)); return Err("undecodable plot frame") };
-        let key = o.get("key").and_then(C::text).unwrap_or("").to_string();
-        let fam = o.get("fam").and_then(C::text).filter(|s| !s.is_empty()).unwrap_or(&key).to_string();
-        // a 3D model rides the same socket; the mesh viewer is separate
-        if key.starts_with("2|") || key.starts_with("3|") || key.starts_with("4|") { return Ok(()); }
-        if let Some(why) = o.get("none").and_then(C::text) {
-            self.fail(key, fam, why, o.get("retryable").and_then(C::bool));
-            return Ok(());
-        }
-        let none: Vec<C> = Vec::new();
-        let refs = match o.get("cs") { Some(C::Arr(a)) => a, _ => &none };
-        // `base` names the source this delta is against: held chunks of another source are not what its indexes mean; none named is the last source applied
-        let base = o.get("base").and_then(C::text).unwrap_or("");
-        let from = if base.is_empty() { self.held_key.clone() } else { base.to_string() };
-        let held: Vec<Arc<Chunk>> = self.held.get(&from).cloned().unwrap_or_default();
-        let stale_base = !base.is_empty() && !self.held.contains_key(base);
-        let mut cs: Vec<Arc<Chunk>> = Vec::with_capacity(refs.len());
-        for r in refs {
-            match r {
-                C::U(k) if !stale_base && *k >= 0 && (*k as usize) < held.len() => cs.push(held[*k as usize].clone()),
-                C::Text(h) => match get_cached_chunk(h) {
-                    Some(c) => cs.push(c),
-                    /* i18n-ok: kept in English in the frame; viewer.rs draws it through trs */ None => { self.fail(key, fam, "Invalid geometry reference. Retry to reload this view.", Some(true)); return Err("missing cached chunk hash"); }
-                },
-                C::Map(_) => {
-                    let ch = Arc::new(Chunk::decode(r));
-                    if let Some(h) = r.get("h").and_then(C::text) { cache_chunk(h, &ch); }
-                    cs.push(ch);
-                }
-                /* i18n-ok: kept in English in the frame; viewer.rs draws it through trs */ _ => { self.fail(key, fam, "Invalid geometry reference. Retry to reload this view.", Some(true)); return Err("invalid geometry reference"); }
-            }
-        }
-        let four = |k: &str| -> [f32; 4] { match o.get(k) { Some(C::Arr(a)) if a.len() >= 4 => [0, 1, 2, 3].map(|i| a[i].int().unwrap_or(0) as f32), _ => [0.; 4] } };
-        if self.held.len() >= MAX_SOURCES && !self.held.contains_key(&key) { self.held.clear(); self.frames.clear(); }
-        self.held.insert(key.clone(), cs.clone()); self.held_key = key.clone();
-        let f = Frame { key: key.clone(), fam, bbox: four("box"), edge: four("edge"), thick: o.get("thick").and_then(C::int).unwrap_or(1600) as f32, chunks: cs, none: String::new(), retryable: None,
-            note: o.get("note").and_then(C::text).unwrap_or("").to_string(), warn: o.get("warn").and_then(C::int).unwrap_or(0) != 0 };
-        self.retrying.remove(&key);
-        self.frames.insert(key, f.clone()); self.frame = Some(f);
-        Ok(())
+        self.apply_decoded(decode_frame(bytes))
     }
 }
 
