@@ -845,6 +845,17 @@ struct Actor {
     /// Infinite context (agents/recall.rs): the process being started is a new turn's, in a fresh session that gets the view; `steering`: the Codex-shaped run being
     /// started is a steer of the running turn, which keeps its session
     recall_fresh: bool, steering: bool,
+    /// When a persistent Claude process became idle with no running turn or background tasks (retired after `claude_idle_retire()`).
+    idle_since: Option<Instant>,
+}
+
+/// Default idle TTL for a persistent Claude child process between turns (15 min): keeps active chats warm while reaping forgotten threads.
+const CLAUDE_IDLE_RETIRE_SECS: u64 = 15 * 60;
+/// Ephemeral internal thread ids (`run*` and `mailcoord-*`) that never receive follow-up turns after their run finishes.
+fn is_ephemeral_thread(th: &str) -> bool { th.starts_with("run") || th.starts_with("mailcoord-") }
+fn claude_idle_retire() -> Option<Duration> {
+    let secs = std::env::var("BACKPLANE_CLAUDE_IDLE_S").ok().and_then(|s| s.parse::<u64>().ok()).unwrap_or(CLAUDE_IDLE_RETIRE_SECS);
+    (secs > 0).then(|| Duration::from_secs(secs))
 }
 
 /// The state a line's events end the turn in.
@@ -863,12 +874,15 @@ async fn recv_opt(r: &mut Option<mpsc::Receiver<String>>) -> Option<Vec<String>>
 async fn exit_opt(r: &mut Option<oneshot::Receiver<Exit>>) -> Result<Exit, oneshot::error::RecvError> { match r { Some(rx) => rx.await, None => std::future::pending().await } }
 
 impl Actor {
-    fn new(ag: Arc<Agents>, th: String) -> Actor { Actor { early: None, hist_ends: ag.ends_of(&th), hist_tx: None, person: false, pressed: false, cx: Cx::new(&th), ag, th, live_proc: None, lines: None, exit: None, live: String::new(), live_gen: 0, ahead: String::new(), last_user: String::new(), recent: VecDeque::new(), pacing: None, rid: 0, cwd: String::new(), cmds: cmds::Cmds::new(), sent: VecDeque::new(), wait: String::new(), prog: bg::Prog::default(), heard: Instant::now(), codex: false, prov: String::new(), model: String::new(), next_ride: false, driver: None, asked: HashMap::new(), steer_now: false, resumed: String::new(), spawn_in: None, spawn_n: 0, acct_tries: 0, handover: false, limit_seen: None, recall_fresh: false, steering: false } }
+    fn new(ag: Arc<Agents>, th: String) -> Actor { Actor { early: None, hist_ends: ag.ends_of(&th), hist_tx: None, person: false, pressed: false, cx: Cx::new(&th), ag, th, live_proc: None, lines: None, exit: None, live: String::new(), live_gen: 0, ahead: String::new(), last_user: String::new(), recent: VecDeque::new(), pacing: None, rid: 0, cwd: String::new(), cmds: cmds::Cmds::new(), sent: VecDeque::new(), wait: String::new(), prog: bg::Prog::default(), heard: Instant::now(), codex: false, prov: String::new(), model: String::new(), next_ride: false, driver: None, asked: HashMap::new(), steer_now: false, resumed: String::new(), spawn_in: None, spawn_n: 0, acct_tries: 0, handover: false, limit_seen: None, recall_fresh: false, steering: false, idle_since: None } }
 
     async fn run(mut self, mut rx: mpsc::Receiver<Cmd>) {
         let mut tick = tokio::time::interval(Duration::from_secs(1)); tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             let pace = self.pacing;
+            let idle_at = if !self.codex && !self.cx.running && self.cx.bg.is_empty() && self.live_proc.is_some() {
+                self.idle_since.and_then(|t| claude_idle_retire().map(|d| t + d))
+            } else { None };
             tokio::select! {
                 c = rx.recv() => match c { None => break, Some(c) => self.cmd(c).await },
                 b = recv_opt(&mut self.lines), if self.lines.is_some() && pace.map_or(true, |t| Instant::now() >= t) => match b {
@@ -877,6 +891,7 @@ impl Actor {
                 },
                 e = exit_opt(&mut self.exit), if self.exit.is_some() => { self.exit = None; let e = e.unwrap_or(Exit { code: None, signal: None, stderr: String::new() }); self.gone(e).await }
                 _ = tokio::time::sleep_until(pace.unwrap_or_else(Instant::now).into()), if pace.is_some() => { self.pacing = None }
+                _ = tokio::time::sleep_until(idle_at.unwrap_or_else(Instant::now).into()), if idle_at.is_some() => { self.retire_live_proc().await; }
                 _ = tick.tick(), if self.cx.running || !self.prog.pend.is_empty() => { self.beat().await }
             }
         }
@@ -884,6 +899,20 @@ impl Actor {
     }
 
     async fn stop(&mut self) { if let Some(p) = self.live_proc.take() { proc::terminate(p.pid, Duration::from_secs(2)) } }
+
+    async fn retire_live_proc(&mut self) {
+        if self.live_proc.is_some() { self.ag.stats.procs_exited.fetch_add(1, Relaxed); }
+        self.stop().await; self.lines = None; self.exit = None; self.cmds = cmds::Cmds::new(); self.wait.clear(); self.asked.clear(); self.idle_since = None;
+    }
+
+    async fn finish_claude_turn(&mut self, auth_failed: bool) {
+        if self.codex || self.cx.running || !self.cx.bg.is_empty() || self.live_proc.is_none() { return }
+        if is_ephemeral_thread(&self.th) || auth_failed {
+            self.retire_live_proc().await;
+        } else {
+            self.idle_since = Some(Instant::now());
+        }
+    }
 
     /// The speed a turn was started at (`turn.tier.<thread>`: "" Normal, "fast", "ultrafast"), for the thread's usage; Claude's result then says what it ran at (lines.rs).
     async fn tier_set(&mut self, th: &str, mode: &str, now: u64) {
@@ -1346,6 +1375,7 @@ impl Actor {
     /// Claude: the process (started if it is not the right one) takes the message on its input.
     async fn claude_send(&mut self, t: &world::T, cwd: &str, msg: &str, text: &str, agent_text: &str, now: u64) {
         if crate::copy::turn_gated(self.pressed) { return } // Copy.turns: nothing but a person's turn writes to an agent on a copy
+        self.idle_since = None;
         let th = self.th.clone(); let (cwd, msg, text, mut agent_text) = (cwd.to_string(), msg.to_string(), text.to_string(), agent_text.to_string());
         // the thread's MCP servers are part of the key: a list changed in Settings > MCP (or by an agent) starts Claude again at its next turn, on the same session
         // the speed dial too: a thread turned to Fast starts Claude again at its next turn with fast mode in its settings, on the same session
@@ -1642,6 +1672,7 @@ impl Actor {
         self.live_close().await; self.commit(ev).await; self.cx.running = false; self.jobs_end();
         if let (Some(d), Some(p)) = (self.driver.as_mut(), self.live_proc.as_ref()) { for s in d.on_stop() { let _ = p.input.try_send(s); } }
         if self.codex { self.stop().await; self.lines = None; self.exit = None; self.next_ride = false; self.codex_next().await } // AgentStop ends the process; mail waiting starts the next turn (ride_interrupted_starts)
+        else { self.finish_claude_turn(false).await; }
     }
 
     /// One read's lines: deltas merged, each line judged by the command ledger and turned into events, the events committed together.
@@ -1649,7 +1680,7 @@ impl Actor {
         if self.codex { return self.codex_batch(ls).await }
         let st = &self.ag.stats; st.lines.fetch_add(ls.len() as u64, Relaxed); st.max_batch_lines.fetch_max(ls.len() as u64, Relaxed);
         let ls = lines::merge(ls); let pace = lines::streaming(&ls); let at = now_s(); self.heard = Instant::now();
-        let mut events: Vec<Value> = vec![]; let mut clear = false; let mut lost = false; let mut sends: Vec<String> = vec![]; let mut act: Option<crate::settings::driver::Act> = None; let mut dropped = false;
+        let mut events: Vec<Value> = vec![]; let mut clear = false; let mut lost = false; let mut sends: Vec<String> = vec![]; let mut act: Option<crate::settings::driver::Act> = None; let mut dropped = false; let mut turn_ended = false; let mut auth_failed = false;
         for l in ls {
             if l.trim().is_empty() { continue }
             let Ok(v) = serde_json::from_str::<Value>(&crate::store::clean(&l)) else { self.ag.stats.bad_lines.fetch_add(1, Relaxed); continue };
@@ -1679,7 +1710,10 @@ impl Actor {
                 }
             };
             let end = turn_end(&fx.events);
+            let auth_before = self.limit_seen.as_ref().is_some_and(|l| l.auth);
             let verdict = crate::settings::driver::on_line(&self.ag.hub, self.ag.accounts.get(), &self.th, &v, end.as_deref(), &mut self.limit_seen).await; // a provider quota/limit line: hold, switch, start the same request again (Fallback.line)
+            if auth_before || self.limit_seen.as_ref().is_some_and(|l| l.auth) || crate::settings::fallback::auth_failure("claude", &v).is_some() { auth_failed = true; }
+            if end.is_some() { turn_ended = true; }
             let (drop_end, vevents) = (verdict.drop_turn_end, verdict.events); if verdict.act.is_some() { act = verdict.act } dropped |= drop_end;
             if v["type"] == "user" && v["parent_tool_use_id"].as_str().unwrap_or("").is_empty() { // Steps.claude: a step after the first tool result of a line
                 if let Some(id) = v["message"]["content"].as_array().and_then(|a| a.iter().find(|b| b["type"] == "tool_result")).and_then(|b| b["tool_use_id"].as_str()) { if !id.is_empty() { self.jobs_step(id) } } }
@@ -1716,6 +1750,7 @@ impl Actor {
         if lost && self.session_lost().await { return }
         if let Some(a) = act { crate::settings::driver::spawn_act(self.ag.clone(), self.th.clone(), a) } // after the commit, from a task of its own
         if let Some(p) = &self.live_proc { for s in sends { let _ = p.input.try_send(s); } }
+        if turn_ended || dropped { self.finish_claude_turn(auth_failed).await; }
         if pace { self.pacing = Some(Instant::now() + Duration::from_millis(lines::PACE_MS)) }
     }
 
@@ -1730,6 +1765,7 @@ impl Actor {
             ev.push(json!({"$":"ActivityLogged","thread":self.th,"act":hub_id("x", at, self.ag.seq()),"tone":"info","kind":"stuck","summary":"Its agent finished its last command but its turn never ended: ended now","at":at}));
             let text = String::new(); ev.extend(self.cx.end(code, &text, at)); if code == 4 && !self.last_user.is_empty() { ev.push(set(format!("failed.{}", self.last_user), "1".into(), at)) }
             self.live_close().await;
+            self.finish_claude_turn(false).await;
         }
         self.commit(ev).await;
     }
@@ -1750,7 +1786,7 @@ impl Actor {
         if let Some(mut rx) = self.lines.take() { while let Ok(Some(b)) = tokio::time::timeout(Duration::from_millis(200), next_batch(&mut rx)).await { self.batch(b).await } }
         if self.spawn_n != n0 { return } // what it wrote was its lost session: another process runs the message now (session_lost)
         let gone_pid = self.live_proc.as_ref().map_or(0, |l| l.pid);
-        self.live_proc = None; self.ag.stats.procs_exited.fetch_add(1, Relaxed);
+        self.live_proc = None; self.idle_since = None; self.ag.stats.procs_exited.fetch_add(1, Relaxed);
         if self.cx.running && session_gone(&e.stderr) && self.can_retry_lost() && self.session_lost().await { return } // it said so on stderr only
         if self.cx.running { // it ended on a limit or a failed login: what the turn's end would have done
             let v = crate::settings::driver::on_exit(&self.ag.hub, self.ag.accounts.get(), &self.th, &e.stderr, &mut self.limit_seen).await;
@@ -1851,5 +1887,12 @@ mod remake_tests {
         assert!(super::remake_folder(r, r).await.is_err());
         std::fs::create_dir_all(&root).unwrap();
         super::remake_folder(r, r).await.unwrap();
+    }
+    #[test] fn ephemeral_thread_detection_matches_mailroom_and_run_lanes() {
+        assert!(super::is_ephemeral_thread("mailcoord-b1796266353-36-turn123"));
+        assert!(super::is_ephemeral_thread("run1796355621-5933"));
+        assert!(super::is_ephemeral_thread("run-b1-123"));
+        assert!(!super::is_ephemeral_thread("t1796266892-186"));
+        assert!(!super::is_ephemeral_thread("p1796266413-58"));
     }
 }
