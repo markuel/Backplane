@@ -454,11 +454,14 @@ impl Element for SelText {
         let Some(styled) = self.styled.as_ref() else { return out };
         let layout = styled.layout().clone(); let lh = layout.line_height();
         let links: Vec<(Range<usize>, String)> = { let r = self.reg.borrow(); r.at(&self.id, self.idx).map(|o| r.blocks[o].links.iter().map(|(r, l)| (r.clone(), l.href.clone())).collect()).unwrap_or_default() };
+        let rects_on = crate::art::rects_on();
         for (r, href) in links {
             if let (Some(pa), Some(pb)) = (layout.position_for_index(r.start), layout.position_for_index(r.end)) {
                 let rect = if pa.y == pb.y { Bounds::from_corners(pa, point(pb.x, pb.y + lh)) } else { Bounds::from_corners(point(bounds.left(), pa.y), point(bounds.right(), pb.y + lh)) };
                 // (check mode: where each link is, for the e2e drivers that click one)
-                /* i18n-ok: an e2e rect name */ crate::art::report(&format!("link:{}", href.replace(['"', '\\'], "")), if pa.y == pb.y { rect } else { Bounds::from_corners(pa, point(bounds.right(), pa.y + lh)) }, window.scale_factor());
+                if rects_on {
+                    /* i18n-ok: an e2e rect name */ crate::art::report(&format!("link:{}", href.replace(['"', '\\'], "")), if pa.y == pb.y { rect } else { Bounds::from_corners(pa, point(bounds.right(), pa.y + lh)) }, window.scale_factor());
+                }
                 out.push((window.insert_hitbox(rect, HitboxBehavior::Normal), CursorStyle::PointingHand));
             }
         }
@@ -478,9 +481,11 @@ impl Element for SelText {
             });
             let est_bar = chip_bar_bounds(last, size(px(chip_room(ch.cmd)), px(20.)), lh, vw, following_x);
             ch.hot = chip_hot_for(span_rects, last, est_bar);
-            let run_id = SharedString::from(format!("run:{}", ch.id));
-            ch.shown = ch.hot.iter().any(|h| h.contains(&mouse)) || super::copyable::focused(&ch.id, window) || super::copyable::focused(&run_id, window) || super::copyable::just_copied(&ch.id)
-                || crate::art::rects_on();   // check runs draw every button, so the window tests find them where the pointer has not been
+            ch.shown = rects_on
+                || ch.hot.iter().any(|h| h.contains(&mouse))
+                || super::copyable::just_copied(&ch.id)
+                || super::copyable::focused(&ch.id, window)
+                || (ch.cmd && super::copyable::focused(&SharedString::from(format!("run:{}", ch.id)), window));
             if !ch.shown { ch.el = None; continue }
             let c = |n: &str| theme::color(light, n);
             let mut bar = div().flex().items_center().gap_px().bg(c("bg")).border_1().border_color(c("line")).shadow_sm();
@@ -516,13 +521,39 @@ impl Element for SelText {
         styled.paint(id, inspector, bounds, rl, &mut (), window, cx);
         for (h, style) in pre.iter() { window.set_cursor_style(*style, h); }
         for ch in self.chips.iter_mut() { if let Some(el) = ch.el.as_mut() { el.paint(window, cx); } }
-        // the pointer coming onto a code span or leaving it draws the frame again, which shows or hides its buttons
-        let hot: Vec<(Vec<Bounds<Pixels>>, bool)> = self.chips.iter().filter(|c| !c.hot.is_empty()).map(|c| (c.hot.clone(), c.shown)).collect();
-        if !hot.is_empty() && !crate::art::rects_on() {
-            window.on_mouse_event(move |e: &MouseMoveEvent, phase, window, _| {
-                if phase != DispatchPhase::Bubble { return }
-                if hot.iter().any(|(h, shown)| h.iter().any(|b| b.contains(&e.position)) != *shown) { window.refresh(); }
-            });
+        // the pointer coming onto a code span or leaving it draws only its owning view again, which shows or hides its buttons without invalidating sibling cached parts
+        if !self.chips.is_empty() && !crate::art::rects_on() {
+            let mut hot: Vec<(Vec<Bounds<Pixels>>, bool)> = Vec::new();
+            let mut union: Option<Bounds<Pixels>> = None;
+            let mut any_shown = false;
+            for c in self.chips.iter_mut() {
+                if c.hot.is_empty() { continue }
+                let rects = std::mem::take(&mut c.hot);
+                for &b in &rects {
+                    union = Some(match union {
+                        None => b,
+                        Some(u) => Bounds::from_corners(
+                            point(u.left().min(b.left()), u.top().min(b.top())),
+                            point(u.right().max(b.right()), u.bottom().max(b.bottom())),
+                        ),
+                    });
+                }
+                any_shown |= c.shown;
+                hot.push((rects, c.shown));
+            }
+            if let Some(union) = union {
+                let owner = window.try_current_view();
+                window.on_mouse_event(move |e: &MouseMoveEvent, phase, window, cx| {
+                    if phase != DispatchPhase::Bubble { return }
+                    if !any_shown && !union.contains(&e.position) { return }
+                    if hot.iter().any(|(h, shown)| h.iter().any(|b| b.contains(&e.position)) != *shown) {
+                        match owner {
+                            Some(v) => cx.notify(v),
+                            None => window.refresh(),
+                        }
+                    }
+                });
+            }
         }
         let mut r = self.reg.borrow_mut(); if let Some(o) = r.at(&self.id, self.idx) { r.blocks[o].layout = Some(BlockLayout::Text(layout)); }
     }
@@ -852,17 +883,66 @@ fn flow_range_rects(lines: &[FlowLine], r: &Range<usize>, lh: Pixels) -> Vec<Bou
     out
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct FlowCacheKey {
+    content_hash: u64,
+    wrap_w_bits: Option<u32>,
+    font_size_bits: u32,
+    lh_bits: u32,
+    scale_bits: u32,
+    font_hash: u64,
+    light: bool,
+    streamer_gen: u64,
+    kind_word_hash: u64,
+}
+
+fn hash_hard_lines(hard_lines: &[HardLine]) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    hard_lines.len().hash(&mut h);
+    for hl in hard_lines {
+        hl.range.start.hash(&mut h);
+        hl.range.end.hash(&mut h);
+        hl.pieces.len().hash(&mut h);
+        for p in &hl.pieces {
+            match p {
+                RawPiece::Chip { label, range } => {
+                    0u8.hash(&mut h);
+                    label.hash(&mut h);
+                    range.start.hash(&mut h);
+                    range.end.hash(&mut h);
+                }
+                RawPiece::Span { text, style, range } => {
+                    1u8.hash(&mut h);
+                    text.hash(&mut h);
+                    range.start.hash(&mut h);
+                    range.end.hash(&mut h);
+                    style.bold.hash(&mut h);
+                    style.italic.hash(&mut h);
+                    style.code.hash(&mut h);
+                    style.strike.hash(&mut h);
+                    style.small.hash(&mut h);
+                    style.link.is_some().hash(&mut h);
+                    style.link.as_ref().is_some_and(|l| l.href.starts_with("backplane://settings/") || l.href.starts_with("backplane://plan/")).hash(&mut h);
+                }
+            }
+        }
+    }
+    h.finish()
+}
+
 /// Selectable, wrapping paragraph element that renders resolved `&provider/model` references as
 /// inline bordered chips while keeping raw text selection/copy (`&provider/model`) and link hits intact.
 pub struct FlowText {
     raw_text: String,
-    hard_lines: Vec<HardLine>,
+    hard_lines: Rc<Vec<HardLine>>,
+    content_hash: u64,
     light: bool,
     reg: Reg,
     id: String,
     idx: usize,
     shaded: Vec<Range<usize>>,
-    measured: Rc<RefCell<Option<BuiltFlow>>>,
+    measured: Rc<RefCell<Option<Rc<BuiltFlow>>>>,
     layout: Option<FlowLayout>,
 }
 
@@ -888,7 +968,62 @@ impl FlowText {
         r.push_block(Info { text: raw_text.to_string(), entry, id: id.clone(), idx, links, copy_spans: vec![], layout: None, more: More::default() });
         drop(r);
         let hard_lines = split_hard_lines(&segs);
-        Self { raw_text: raw_text.to_string(), hard_lines, light, reg: reg.clone(), id, idx, shaded, measured: Rc::new(RefCell::new(None)), layout: None }
+        let content_hash = hash_hard_lines(&hard_lines);
+        Self { raw_text: raw_text.to_string(), hard_lines: Rc::new(hard_lines), content_hash, light, reg: reg.clone(), id, idx, shaded, measured: Rc::new(RefCell::new(None)), layout: None }
+    }
+
+    fn build_cached(content_hash: u64, hard_lines: &[HardLine], light: bool, wrap_w: Option<f32>, style: &TextStyle, window: &Window) -> Rc<BuiltFlow> {
+        use std::hash::{Hash, Hasher};
+        let sc = crate::scale::s();
+        let font_size = style.font_size.to_pixels(window.rem_size());
+        let lh = style.line_height.to_pixels(font_size.into(), window.rem_size());
+        let base_font = style.font();
+        let mut fh = std::collections::hash_map::DefaultHasher::new();
+        base_font.hash(&mut fh);
+        let kind_word = crate::i18n::trs("model");
+        let mut kh = std::collections::hash_map::DefaultHasher::new();
+        kind_word.hash(&mut kh);
+        let key = FlowCacheKey {
+            content_hash,
+            wrap_w_bits: wrap_w.map(f32::to_bits),
+            font_size_bits: f32::from(font_size).to_bits(),
+            lh_bits: f32::from(lh).to_bits(),
+            scale_bits: sc.to_bits(),
+            font_hash: fh.finish(),
+            light,
+            streamer_gen: crate::streamer::generation(),
+            kind_word_hash: kh.finish(),
+        };
+        thread_local! {
+            static FLOW_CACHE: RefCell<(u64, std::collections::HashMap<FlowCacheKey, (u64, Rc<BuiltFlow>)>)> =
+                RefCell::new((0, std::collections::HashMap::new()));
+        }
+        const FLOW_CACHE_MAX: usize = 256;
+        if let Some(hit) = FLOW_CACHE.with(|c| {
+            let mut g = c.borrow_mut();
+            g.0 = g.0.wrapping_add(1);
+            let now = g.0;
+            g.1.get_mut(&key).map(|(t, flow)| {
+                *t = now;
+                flow.clone()
+            })
+        }) {
+            return hit;
+        }
+        let built = Rc::new(FlowText::build(hard_lines, light, wrap_w, style, window));
+        FLOW_CACHE.with(|c| {
+            let mut g = c.borrow_mut();
+            if g.1.len() >= FLOW_CACHE_MAX {
+                let mut ticks: Vec<u64> = g.1.values().map(|(t, _)| *t).collect();
+                let mid = ticks.len() / 2;
+                let (_, &mut cut, _) = ticks.select_nth_unstable(mid);
+                g.1.retain(|_, (t, _)| *t > cut);
+            }
+            g.0 = g.0.wrapping_add(1);
+            let now = g.0;
+            g.1.insert(key, (now, built.clone()));
+        });
+        built
     }
 
     fn build(hard_lines: &[HardLine], light: bool, wrap_w: Option<f32>, style: &TextStyle, window: &Window) -> BuiltFlow {
@@ -998,12 +1133,13 @@ impl FlowText {
                 let line_byte_range = line_atoms.first().map(|a| a.range.start).unwrap_or(hl.range.start)..line_atoms.last().map(|a| a.range.end).unwrap_or(hl.range.end);
 
                 // Merge adjacent text atoms with identical style so prose keeps natural kerning and single ShapedLine layout per span.
+                // Reuse the already-shaped single atom directly when no merge occurred.
                 let mut merged: Vec<BuiltItem> = Vec::new();
-                let mut pending: Option<(String, md::Style, Range<usize>)> = None;
+                let mut pending: Option<(String, md::Style, Range<usize>, Option<ShapedLine>)> = None;
                 let mut x = px(0.);
-                let flush_pending = |pending: &mut Option<(String, md::Style, Range<usize>)>, x: &mut Pixels, merged: &mut Vec<BuiltItem>| {
-                    if let Some((txt, st, rng)) = pending.take() {
-                        let shaped = shape_text_piece(&txt, &st, &base_font, font_size, light, window);
+                let flush_pending = |pending: &mut Option<(String, md::Style, Range<usize>, Option<ShapedLine>)>, x: &mut Pixels, merged: &mut Vec<BuiltItem>| {
+                    if let Some((txt, st, rng, pre_shaped)) = pending.take() {
+                        let shaped = pre_shaped.unwrap_or_else(|| shape_text_piece(&txt, &st, &base_font, font_size, light, window));
                         let w = shaped.width;
                         merged.push(BuiltItem::Text { x: *x, range: rng, shaped });
                         *x += w;
@@ -1011,13 +1147,14 @@ impl FlowText {
                 };
                 for a in line_atoms {
                     match &a.kind {
-                        AtomKind::Text { text, style: st, .. } => {
-                            if let Some((ptxt, pst, prng)) = pending.as_mut() && *pst == *st && prng.end == a.range.start {
+                        AtomKind::Text { text, style: st, shaped } => {
+                            if let Some((ptxt, pst, prng, pre_shaped)) = pending.as_mut() && *pst == *st && prng.end == a.range.start {
                                 ptxt.push_str(text);
                                 prng.end = a.range.end;
+                                *pre_shaped = None;
                             } else {
                                 flush_pending(&mut pending, &mut x, &mut merged);
-                                pending = Some((text.clone(), st.clone(), a.range.clone()));
+                                pending = Some((text.clone(), st.clone(), a.range.clone(), Some(shaped.clone())));
                             }
                         }
                         AtomKind::Chip { amp, label, kind, width, height, pad_x, gap } => {
@@ -1054,13 +1191,14 @@ impl Element for FlowText {
     fn request_layout(&mut self, _: Option<&GlobalElementId>, _: Option<&InspectorElementId>, window: &mut Window, _: &mut App) -> (LayoutId, ()) {
         let style = window.text_style();
         let hard_lines = self.hard_lines.clone();
+        let content_hash = self.content_hash;
         let light = self.light;
         let cache = self.measured.clone();
         let layout_id = window.request_measured_layout(Default::default(), move |known, avail, window, _| {
             let wrap_w = known.width.or(match avail.width { AvailableSpace::Definite(x) => Some(x), _ => None }).map(f32::from);
             let mut g = cache.borrow_mut();
             if g.as_ref().is_none_or(|b| b.wrap_w != wrap_w) {
-                *g = Some(FlowText::build(&hard_lines, light, wrap_w, &style, window));
+                *g = Some(FlowText::build_cached(content_hash, &hard_lines, light, wrap_w, &style, window));
             }
             g.as_ref().unwrap().size
         });
@@ -1074,24 +1212,24 @@ impl Element for FlowText {
             let mut g = self.measured.borrow_mut();
             let need_rebuild = g.as_ref().is_none_or(|b| flow_needs_rebuild(b.wrap_w, f32::from(b.size.width), b.lines.len(), bounds_w));
             if need_rebuild {
-                *g = Some(FlowText::build(&self.hard_lines, self.light, Some(bounds_w), &style, window));
+                *g = Some(FlowText::build_cached(self.content_hash, &self.hard_lines, self.light, Some(bounds_w), &style, window));
             }
             g.as_ref().unwrap().clone()
         };
-        let lines = built.lines.into_iter().map(|vl| {
+        let lines = built.lines.iter().map(|vl| {
             let top = bounds.top() + vl.top;
-            let items = vl.items.into_iter().map(|it| match it {
-                BuiltItem::Text { x, range, shaped } => FlowItem::Text { x: bounds.left() + x, text_y: vl.text_y, range, shaped },
+            let items = vl.items.iter().map(|it| match it {
+                BuiltItem::Text { x, range, shaped } => FlowItem::Text { x: bounds.left() + *x, text_y: vl.text_y, range: range.clone(), shaped: shaped.clone() },
                 BuiltItem::Chip { x, w, h, pad_x, gap, range, amp, label, kind } => {
-                    let chip_y = top + (vl.height - h) / 2.;
-                    let rect = Bounds::new(point(bounds.left() + x, chip_y), size(w, h));
-                    let amp_x = rect.left() + pad_x;
-                    let label_x = amp_x + amp.width + gap;
-                    let kind_x = label_x + label.width + gap;
-                    FlowItem::Chip { rect, range, amp, label, kind, amp_x, label_x, kind_x }
+                    let chip_y = top + (vl.height - *h) / 2.;
+                    let rect = Bounds::new(point(bounds.left() + *x, chip_y), size(*w, *h));
+                    let amp_x = rect.left() + *pad_x;
+                    let label_x = amp_x + amp.width + *gap;
+                    let kind_x = label_x + label.width + *gap;
+                    FlowItem::Chip { rect, range: range.clone(), amp: amp.clone(), label: label.clone(), kind: kind.clone(), amp_x, label_x, kind_x }
                 }
             }).collect();
-            FlowLine { top, height: vl.height, text_y: vl.text_y, range: vl.range, has_chip: vl.has_chip, items }
+            FlowLine { top, height: vl.height, text_y: vl.text_y, range: vl.range.clone(), has_chip: vl.has_chip, items }
         }).collect();
         let layout = FlowLayout { bounds, line_height: built.lh, text_len: self.raw_text.len(), lines };
 
@@ -1100,10 +1238,13 @@ impl Element for FlowText {
             let r = self.reg.borrow();
             r.at(&self.id, self.idx).map(|o| r.blocks[o].links.iter().map(|(r, l)| (r.clone(), l.href.clone())).collect()).unwrap_or_default()
         };
+        let rects_on = crate::art::rects_on();
         for (r, href) in links {
             let rects = flow_range_rects(&layout.lines, &r, layout.line_height);
-            if let Some(first) = rects.first() {
-                /* i18n-ok: an e2e rect name */ crate::art::report(&format!("link:{}", href.replace(['"', '\\'], "")), *first, window.scale_factor());
+            if rects_on {
+                if let Some(first) = rects.first() {
+                    /* i18n-ok: an e2e rect name */ crate::art::report(&format!("link:{}", href.replace(['"', '\\'], "")), *first, window.scale_factor());
+                }
             }
             for rect in rects {
                 out.push((window.insert_hitbox(rect, HitboxBehavior::Normal), CursorStyle::PointingHand));
@@ -1114,7 +1255,7 @@ impl Element for FlowText {
     }
 
     fn paint(&mut self, _: Option<&GlobalElementId>, _: Option<&InspectorElementId>, _: Bounds<Pixels>, _: &mut (), pre: &mut Vec<(Hitbox, CursorStyle)>, window: &mut Window, cx: &mut App) {
-        let Some(layout) = self.layout.clone() else { return };
+        let Some(layout) = self.layout.take() else { return };
         let c = |n: &str| theme::color(self.light, n);
         let shade = c("raise");
         for r in &self.shaded {

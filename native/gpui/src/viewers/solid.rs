@@ -1281,7 +1281,7 @@ impl Render for SolidPage {
         let [pw, ph, sf, _, _] = *self.size.lock().unwrap();
         // the model was fitted before the panel's size was known: an untouched camera is fitted again to the real shape
         if let Some(m) = self.core.mesh.clone() { if pw > 0.0 && ph > 0.0 && !self.core.touched && aspect_changed(self.core.fit_aspect, pw / ph) { self.core.fit_aspect = pw / ph; self.core.cam = Some(Camera::fit_to(m.center, m.radius, self.core.fit_aspect)); self.core.fitted = (m.center, m.radius); self.core.bump_view(); self.ask_render(false); } }
-        if self.core.mesh.is_some() && pw > 0.0 { let want = (((pw * sf) as usize).max(64), ((ph * sf) as usize).max(48)); if self.drag.is_none() && want.0 * want.1 <= MAX_PIXELS && want != self.core.asked && self.core.asked.0 * 2 != want.0 { self.ask_render(false); } }
+        if self.core.mesh.is_some() && pw > 0.0 { let want = (((pw * sf) as usize).max(64), ((ph * sf) as usize).max(48)); if self.drag.is_none() && !self.fading && want.0 * want.1 <= MAX_PIXELS && want != self.core.asked && self.core.asked.0 * 2 != want.0 { self.ask_render(false); } }
         // the model is here and its first picture is being drawn (a big board on a machine without a usable GPU: a second or two): said, not blank
         let stage = { let t = self.stage_text(); if t.is_empty() && self.core.image.is_none() && self.core.mesh.is_some() { trs(DRAWING) } else { t } };
         let making_other = self.stage.as_ref().is_some_and(|s| s.key != self.core.key);

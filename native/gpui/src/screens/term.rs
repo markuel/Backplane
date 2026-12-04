@@ -203,10 +203,43 @@ pub fn live(state: &str) -> bool { state.is_empty() || state == "running" || sta
 /// A row's runs as drawn: in streamer mode the row is masked as one text (an identifier split over two colours is still found), one `*` per
 /// hidden cell, and cut back into the runs by their cell counts, so nothing moves on the grid.
 pub fn shown_runs(runs: &[vt::VRun]) -> std::borrow::Cow<'_, [vt::VRun]> {
+    if !crate::streamer::is_active() { return std::borrow::Cow::Borrowed(runs) }
     let whole: String = runs.iter().map(|r| r.text.as_str()).collect();
     let Some(masked) = crate::streamer::same_width(&whole, true) else { return std::borrow::Cow::Borrowed(runs) };
     let mut chars = masked.chars();
     std::borrow::Cow::Owned(runs.iter().map(|r| vt::VRun { text: chars.by_ref().take(r.text.chars().count()).collect(), ..r.clone() }).collect())
+}
+
+/// Coalesce a terminal row's runs into a single `StyledText` with `Vec<TextRun>` (1 element per non-empty row instead of one `Div` per run).
+fn row_styled_text(runs: &[vt::VRun], mono: &Font, mono_bold: &Font) -> Option<StyledText> {
+    let total_len: usize = runs.iter().map(|r| r.text.len()).sum();
+    if total_len == 0 { return None }
+    let mut text = String::with_capacity(total_len);
+    let mut truns: Vec<TextRun> = Vec::with_capacity(runs.len());
+    let mut prev_style: Option<(u32, u32, bool, bool)> = None;
+    for r in runs {
+        if r.text.is_empty() { continue }
+        text.push_str(&r.text);
+        let style_key = (r.fg, r.bg, r.bold, r.underline);
+        if prev_style == Some(style_key) {
+            if let Some(last) = truns.last_mut() {
+                last.len += r.text.len();
+                continue;
+            }
+        }
+        prev_style = Some(style_key);
+        let color: Hsla = rgb(r.fg).into();
+        truns.push(TextRun {
+            len: r.text.len(),
+            font: if r.bold { mono_bold.clone() } else { mono.clone() },
+            color,
+            background_color: (r.bg != vt::DEFAULT_BG).then(|| rgb(r.bg).into()),
+            underline: r.underline.then(|| UnderlineStyle { color: Some(color), thickness: px(1.), wavy: false }),
+            strikethrough: None,
+        });
+    }
+    if text.is_empty() { return None }
+    Some(StyledText::new(text).with_runs(truns))
 }
 
 impl Term {
@@ -559,12 +592,16 @@ impl Backplane {
         let running = live(&state);
         /* i18n-ok: names, no words */ let label = if name.is_empty() || name == title { title.clone() } else { format!("{title} · {name}") };
         let fg = |x: u32| rgb(x);
-        let mut body = div().relative().font(crate::art::mono_font()).text_size(px(FONT_PX)).line_height(px(LINE_PX)).text_color(fg(vt::DEFAULT_FG)).whitespace_nowrap().overflow_hidden()
+        let mono = crate::art::mono_font();
+        let mut mono_bold = mono.clone();
+        mono_bold.weight = FontWeight::BOLD;
+        let mut body = div().relative().font(mono.clone()).text_size(px(FONT_PX)).line_height(px(LINE_PX)).text_color(fg(vt::DEFAULT_FG)).whitespace_nowrap().overflow_hidden()
             .w(px(vcols as f32 * cw)).max_w_full().h(px(n as f32 * LINE_PX));
         for (i, line) in lines.iter().skip(top).take(n).enumerate() {
-            let mut row = div().absolute().left_0().top(px(i as f32 * LINE_PX)).h(px(LINE_PX)).flex();
-            for r in shown_runs(&line.runs).iter() { row = row.child(div().text_color(fg(r.fg)).when(r.bg != vt::DEFAULT_BG, |d| d.bg(fg(r.bg))).when(r.bold, |d| d.font_weight(FontWeight::BOLD)).when(r.underline, |d| d.underline()).child(r.text.clone())); }
-            body = body.child(row);
+            let shown = shown_runs(&line.runs);
+            if let Some(st) = row_styled_text(shown.as_ref(), &mono, &mono_bold) {
+                body = body.child(div().absolute().left_0().top(px(i as f32 * LINE_PX)).h(px(LINE_PX)).child(st));
+            }
         }
         if running && cur.visible && cur.y >= top && cur.y < top + n {
             let k = div().absolute().left(px(cur.x as f32 * cw)).top(px((cur.y - top) as f32 * LINE_PX)).w(px(cw)).h(px(LINE_PX));
@@ -610,7 +647,10 @@ pub fn view(cx: &mut Context<Backplane>, window: &mut Window, light: bool, l: &c
         None => (vec![], vt::VCur { x: 0, y: 0, visible: false }, 0, 0, 0, None, String::new()),
     };
     let fg = |x: u32| rgb(x);
-    let mut body = div().relative().font(crate::art::mono_font()).text_size(px(FONT_PX)).line_height(px(lh)).text_color(fg(vt::DEFAULT_FG)).whitespace_nowrap().overflow_hidden().size_full();
+    let mono = crate::art::mono_font();
+    let mut mono_bold = mono.clone();
+    mono_bold.weight = FontWeight::BOLD;
+    let mut body = div().relative().font(mono.clone()).text_size(px(FONT_PX)).line_height(px(lh)).text_color(fg(vt::DEFAULT_FG)).whitespace_nowrap().overflow_hidden().size_full();
     body = body.child(canvas(move |b, _, _| grid.set(b), |_, _, _, _| {}).absolute().size_full());
     // the selection, under the text
     if let Some(s) = sel {
@@ -622,11 +662,10 @@ pub fn view(cx: &mut Context<Backplane>, window: &mut Window, light: bool, l: &c
         }
     }
     for (i, line) in lines.iter().enumerate() {
-        let mut row = div().absolute().left_0().top(px(i as f32 * lh)).h(px(lh)).flex();
-        for r in shown_runs(&line.runs).iter() {
-            row = row.child(div().text_color(fg(r.fg)).when(r.bg != vt::DEFAULT_BG, |d| d.bg(fg(r.bg))).when(r.bold, |d| d.font_weight(FontWeight::BOLD)).when(r.underline, |d| d.underline()).child(r.text.clone()));
+        let shown = shown_runs(&line.runs);
+        if let Some(st) = row_styled_text(shown.as_ref(), &mono, &mono_bold) {
+            body = body.child(div().absolute().left_0().top(px(i as f32 * lh)).h(px(lh)).child(st));
         }
-        body = body.child(row);
     }
     if cursor.visible && scroll == 0 && rows_on > 0 {
         let cur = div().absolute().left(px(cursor.x as f32 * cw)).top(px(cursor.y as f32 * lh)).w(px(cw)).h(px(lh));

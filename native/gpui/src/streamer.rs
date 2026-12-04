@@ -4,7 +4,9 @@
 //! emails, Google accounts, machine names, the hub's home and user) and from this computer (its home, user and host name); patterns catch
 //! the rest (any email, home path, tailnet name, IP address, phone number, key-shaped token, a link's secret, a pairing code).
 //! A pure function: the same identifiers and text give the same edits. On or off, and why, is decided here too (`Mode::on`).
+use std::borrow::Cow;
 use std::ops::Range;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 
 /// What one match becomes. Placeholders say what was there without any of it.
@@ -318,22 +320,107 @@ impl Masker {
     /// Every part of `s` to hide, with what is drawn instead: sorted, not overlapping, each on character boundaries.
     pub fn edits(&self, s: &str) -> Vec<(Range<usize>, String)> {
         if s.len() < 2 { return vec![] }
+        const B_AT: u16 = 1 << 0;
+        const B_DIGIT: u16 = 1 << 1;
+        const B_HEX: u16 = 1 << 2;
+        const B_UPPER: u16 = 1 << 3;
+        const B_SLASH: u16 = 1 << 4;
+        const B_COLON: u16 = 1 << 5;
+        const B_DOT: u16 = 1 << 6;
+        const B_EQ: u16 = 1 << 7;
+        const B_KEY_SEP: u16 = 1 << 8;
+        const B_SPACE: u16 = 1 << 9;
+
+        let mut mask: u16 = 0;
+        for &b in s.as_bytes() {
+            match b {
+                b'0'..=b'9' => mask |= B_DIGIT | B_HEX,
+                b'A'..=b'F' => mask |= B_UPPER | B_HEX,
+                b'G'..=b'Z' => mask |= B_UPPER,
+                b'a'..=b'f' => mask |= B_HEX,
+                b'@' => mask |= B_AT,
+                b'/' | b'\\' => mask |= B_SLASH,
+                b':' => mask |= B_COLON,
+                b'.' => mask |= B_DOT,
+                b'=' => mask |= B_EQ,
+                b'-' | b'_' => mask |= B_KEY_SEP,
+                b' ' => mask |= B_KEY_SEP | B_SPACE,
+                _ => {}
+            }
+        }
+
+        let len = s.len();
+        let need_tailnet = (mask & B_DOT) != 0 && len >= 8;
+        let need_ci_labels = !self.ci_labels.is_empty();
+        let need_words = !self.words.is_empty();
+        let need_text_words = !self.text_words.is_empty();
+        let need_users = !self.users.is_empty() && (mask & B_AT) != 0;
+        let need_url_secrets = (mask & B_EQ) != 0 && len >= 6;
+        let need_codes = len >= 11 && (mask & B_SPACE) != 0 && (mask & (B_UPPER | B_DIGIT)) != 0;
+
         let mut found: Vec<(Range<usize>, &str)> = vec![];
-        let lower = s.to_ascii_lowercase(); // (the same byte offsets: only ASCII changes)
-        for h in &self.homes { for (i, _) in s.match_indices(h.as_str()) { let e = i + h.len(); if e >= s.len() || !path_char(s.as_bytes()[e]) { found.push((i..e, HOME)) } } }
-        home_paths(s, &mut found);
-        emails(s, &mut found);
-        tailnet(&lower, &mut found);
-        for (l, with) in &self.ci_labels { for (i, _) in lower.match_indices(l.as_str()) { if word_at(&lower, i, l.len()) { found.push((i..i + l.len(), with.as_str())) } } }
-        for (l, with) in &self.labels { for (i, _) in s.match_indices(l.as_str()) { if word_at(s, i, l.len()) { found.push((i..i + l.len(), with.as_str())) } } }
-        for (w, with) in &self.words { for (i, _) in lower.match_indices(w.as_str()) { if word_at(&lower, i, w.len()) { found.push((i..i + w.len(), *with)) } } }
-        for (w, with) in &self.text_words { for (i, _) in lower.match_indices(w.as_str()) { if word_at(&lower, i, w.len()) { found.push((i..i + w.len(), with.as_str())) } } }
-        for u in &self.users { for (i, _) in lower.match_indices(u.as_str()) {
-            let end = i + u.len();
-            if word_at(&lower, i, u.len()) && lower[end..].starts_with('@') { found.push((i..end, USER)) }
-        } }
-        ipv4(s, &mut found); ipv6(s, &mut found);
-        keys(s, &mut found); url_secrets(&lower, &mut found); phones(s, &mut found); codes(&lower, s, &mut found); invites(s, &mut found); hex_secrets(s, &mut found);
+        for h in &self.homes {
+            for (i, _) in s.match_indices(h.as_str()) {
+                let e = i + h.len();
+                if e >= len || !path_char(s.as_bytes()[e]) { found.push((i..e, HOME)) }
+            }
+        }
+        if (mask & B_SLASH) != 0 && len >= 7 { home_paths(s, &mut found); }
+        if (mask & (B_AT | B_DOT)) == (B_AT | B_DOT) && len >= 6 { emails(s, &mut found); }
+        for (l, with) in &self.labels {
+            for (i, _) in s.match_indices(l.as_str()) {
+                if word_at(s, i, l.len()) { found.push((i..i + l.len(), with.as_str())) }
+            }
+        }
+
+        if need_tailnet || need_ci_labels || need_words || need_text_words || need_users || need_url_secrets || need_codes {
+            // (the same byte offsets: only ASCII changes; borrow when already lowercase)
+            let lower: Cow<'_, str> = if (mask & B_UPPER) != 0 {
+                Cow::Owned(s.to_ascii_lowercase())
+            } else {
+                Cow::Borrowed(s)
+            };
+            let lo = lower.as_ref();
+            if need_tailnet { tailnet(lo, &mut found); }
+            if need_ci_labels {
+                for (l, with) in &self.ci_labels {
+                    for (i, _) in lo.match_indices(l.as_str()) {
+                        if word_at(lo, i, l.len()) { found.push((i..i + l.len(), with.as_str())) }
+                    }
+                }
+            }
+            if need_words {
+                for (w, with) in &self.words {
+                    for (i, _) in lo.match_indices(w.as_str()) {
+                        if word_at(lo, i, w.len()) { found.push((i..i + w.len(), *with)) }
+                    }
+                }
+            }
+            if need_text_words {
+                for (w, with) in &self.text_words {
+                    for (i, _) in lo.match_indices(w.as_str()) {
+                        if word_at(lo, i, w.len()) { found.push((i..i + w.len(), with.as_str())) }
+                    }
+                }
+            }
+            if need_users {
+                for u in &self.users {
+                    for (i, _) in lo.match_indices(u.as_str()) {
+                        let end = i + u.len();
+                        if word_at(lo, i, u.len()) && lo[end..].starts_with('@') { found.push((i..end, USER)) }
+                    }
+                }
+            }
+            if need_url_secrets { url_secrets(lo, &mut found); }
+            if need_codes { codes(lo, s, &mut found); }
+        }
+
+        if (mask & (B_DIGIT | B_DOT)) == (B_DIGIT | B_DOT) && len >= 7 { ipv4(s, &mut found); }
+        if (mask & (B_COLON | B_HEX)) == (B_COLON | B_HEX) && len >= 6 { ipv6(s, &mut found); }
+        if len >= 19 && (mask & (B_KEY_SEP | B_UPPER)) != 0 { keys(s, &mut found); }
+        if (mask & B_DIGIT) != 0 && len >= 9 { phones(s, &mut found); }
+        if (mask & (B_COLON | B_DIGIT)) == (B_COLON | B_DIGIT) && len >= 8 { invites(s, &mut found); }
+        if (mask & B_HEX) != 0 && len >= 32 { hex_secrets(s, &mut found); }
         merge(found)
     }
     /// `s` as drawn.
@@ -382,6 +469,7 @@ pub fn apply(s: &str, edits: &[(Range<usize>, String)]) -> String {
 
 /// Overlapping finds become one: the earliest start wins and the span grows to cover the others; its placeholder is the widest find's.
 fn merge(mut f: Vec<(Range<usize>, &str)>) -> Vec<(Range<usize>, String)> {
+    if f.is_empty() { return vec![] }
     f.sort_by(|a, b| a.0.start.cmp(&b.0.start).then(b.0.end.cmp(&a.0.end)));
     let mut out: Vec<(Range<usize>, &str, usize)> = vec![];
     for (r, w) in f {
@@ -547,8 +635,20 @@ fn phones<'a>(s: &str, out: &mut Vec<(Range<usize>, &'a str)>) {
     }
 }
 fn is_nanp(t: &str) -> bool {
-    let shape: String = t.chars().map(|c| if c.is_ascii_digit() { 'd' } else { c }).collect();
-    matches!(shape.as_str(), "(ddd) ddd-dddd" | "(ddd)ddd-dddd" | "ddd-ddd-dddd" | "ddd.ddd.dddd")
+    let b = t.as_bytes();
+    let d = |i: usize| b[i].is_ascii_digit();
+    match b.len() {
+        // "(ddd) ddd-dddd"
+        14 => b[0] == b'(' && b[4] == b')' && b[5] == b' ' && b[9] == b'-'
+            && d(1) && d(2) && d(3) && d(6) && d(7) && d(8) && d(10) && d(11) && d(12) && d(13),
+        // "(ddd)ddd-dddd"
+        13 => b[0] == b'(' && b[4] == b')' && b[8] == b'-'
+            && d(1) && d(2) && d(3) && d(5) && d(6) && d(7) && d(9) && d(10) && d(11) && d(12),
+        // "ddd-ddd-dddd" or "ddd.ddd.dddd"
+        12 => ((b[3] == b'-' && b[7] == b'-') || (b[3] == b'.' && b[7] == b'.'))
+            && d(0) && d(1) && d(2) && d(4) && d(5) && d(6) && d(8) && d(9) && d(10) && d(11),
+        _ => false,
+    }
 }
 /// A pairing or sign-in code: the word after "code" ("Short code K7QP2MXA", "Code: ABCD-EFGH"), letters and digits, 6 to 12 of them.
 fn codes<'a>(lower: &str, s: &str, out: &mut Vec<(Range<usize>, &'a str)>) {
@@ -583,12 +683,26 @@ impl Mode {
 
 /// The masker in force (None: off). gpui's filter reads it for every string it lays out.
 static ACTIVE: RwLock<Option<Arc<Masker>>> = RwLock::new(None);
-pub fn active() -> Option<Arc<Masker>> { ACTIVE.read().ok().and_then(|g| g.clone()) }
-pub fn is_on() -> bool { ACTIVE.read().map_or(false, |g| g.is_some()) }
+static ON: AtomicBool = AtomicBool::new(false);
+static GEN: AtomicU64 = AtomicU64::new(0);
+/// Lock-free check for whether Streamer Mode is currently active.
+#[inline]
+pub fn is_active() -> bool { ON.load(Ordering::Acquire) }
+/// Monotonic counter incremented on every `set(...)` call, for invalidating shaped-text caches.
+#[inline]
+pub fn generation() -> u64 { GEN.load(Ordering::Acquire) }
+pub fn active() -> Option<Arc<Masker>> {
+    if !is_active() { return None }
+    ACTIVE.read().ok().and_then(|g| g.clone())
+}
+pub fn is_on() -> bool { is_active() }
 /// Turn masking on with these identifiers, or off. gpui's text filter follows; the caller redraws every window.
 pub fn set(m: Option<Masker>) {
+    let on = m.is_some();
     let m = m.map(Arc::new);
     if let Ok(mut g) = ACTIVE.write() { *g = m.clone() }
+    ON.store(on, Ordering::Release);
+    GEN.fetch_add(1, Ordering::Release);
     gpui::set_text_filter(m.map(|m| Arc::new(move |s: &str| m.edits(s)) as gpui::TextFilter));
 }
 /// A string drawn through anything that is not a gpui text element (a window title): masked while on.

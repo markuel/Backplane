@@ -15,7 +15,7 @@ pub struct CefPage {
     tabs: Vec<Arc<Tab>>, active: usize, focus: FocusHandle, bar_focus: FocusHandle, bar_text: String, bar_edit: bool,
     bounds: Arc<Mutex<Option<Bounds<Pixels>>>>, image: Option<Arc<RenderImage>>, retired: Vec<Arc<RenderImage>>,
     wake: async_channel::Sender<()>, hub: tokio::sync::mpsc::Sender<Command>, owner: String, port: u16,
-    pub taken: bool, pub light: bool, /** what a new or empty tab opens (the hub's start page) */ pub start: String, fresh: bool, sample: [u8; 3], lat_probe: Option<(std::time::Instant, [u8; 3])>, lat_ms: f64, stats: (u32, u32, usize), buttons: u32, visible: bool, composing: bool, attached: Vec<String>, pub status: String, last_mouse: (i32, i32),
+    pub taken: bool, pub light: bool, /** what a new or empty tab opens (the hub's start page) */ pub start: String, fresh: bool, sample: [u8; 3], lat_probe: Option<(std::time::Instant, [u8; 3])>, lat_ms: f64, buttons: u32, visible: bool, composing: bool, attached: Vec<String>, pub status: String, last_mouse: (i32, i32),
     /// windowed: the client window (None until the first render decides; Some(None): off screen), the pane's marker hitbox in the last frame,
     /// where each tab's child was put (by tab), whether something drawn later covers the pane, gpui keys from the page waiting for a window
     host: Option<Option<native::Host>>, marker: Arc<Mutex<Option<HitboxId>>>, placed: std::collections::HashMap<usize, (Option<native::R>, u64)>, covered: bool,
@@ -32,7 +32,7 @@ impl CefPage {
                 cx.background_executor().timer(std::time::Duration::from_millis(16)).await; // at most ~60 repaints a second
             }
         }).detach();
-        let mut me = CefPage { header_owner: None, tabs: Vec::new(), active: 0, focus: cx.focus_handle(), bar_focus: cx.focus_handle(), bar_text: String::new(), bar_edit: false, bounds: Arc::default(), image: None, retired: Vec::new(), wake, hub, owner, port, taken: false, light: false, start: "about:blank".into(), fresh: false, sample: [0; 3], lat_probe: None, lat_ms: -1.0, buttons: 0, visible: false, composing: false, attached: Vec::new(), status: String::new(), stats: (0, 0, 0), last_mouse: (0, 0),
+        let mut me = CefPage { header_owner: None, tabs: Vec::new(), active: 0, focus: cx.focus_handle(), bar_focus: cx.focus_handle(), bar_text: String::new(), bar_edit: false, bounds: Arc::default(), image: None, retired: Vec::new(), wake, hub, owner, port, taken: false, light: false, start: "about:blank".into(), fresh: false, sample: [0; 3], lat_probe: None, lat_ms: -1.0, buttons: 0, visible: false, composing: false, attached: Vec::new(), status: String::new(), last_mouse: (0, 0),
             host: None, marker: Arc::default(), placed: Default::default(), covered: false, from_page: Vec::new(), lat_native: Arc::new(Mutex::new(-1.0)), focus_handoff: super::cef_focus::FocusHandoff::new(), pending_self_blur_seq: None, dispatching: Arc::default(), subs: Vec::new() };
         me
     }
@@ -202,12 +202,16 @@ impl CefPage {
         if self.tabs.is_empty() && self.host.is_some() { self.new_tab(&self.start.clone(), cx); }
         if let Some(t) = self.tab().cloned() {
             if let Some(f) = t.take_frame() {
-                // the probe pixel (page x,y 350,350, a square the bench page flips on click) and a resize probe: how long from the input to a painted frame that shows it
-                let px = |x: u32, y: u32| -> [u8; 3] { let i = ((y.min(f.h.saturating_sub(1)) * f.w + x.min(f.w.saturating_sub(1))) * 4) as usize; f.bgra.get(i..i + 3).map_or([0; 3], |p| [p[0], p[1], p[2]]) };
-                self.sample = px(350, 350);
-                if let Some((t0, old)) = self.lat_probe { if self.sample != old { self.lat_ms = t0.elapsed().as_secs_f64() * 1e3; self.lat_probe = None; } }
-                self.stats = (f.w, f.h, f.bgra.chunks(4).step_by(97).filter(|p| p[0] < 240 || p[1] < 240 || p[2] < 240).count()); if let Some(buf) = image::RgbaImage::from_raw(f.w, f.h, f.bgra) { // CEF paints BGRA, which is what gpui's RenderImage holds
-                if let Some(old) = self.image.replace(Arc::new(RenderImage::new(vec![image::Frame::new(buf)]))) { self.retired.push(old); } } }
+                // Only read the latency probe pixel when an e2e latency probe is actively running (and compute full pixel stats on demand in script/browser_op).
+                if let Some((t0, old)) = self.lat_probe {
+                    let i = ((350u32.min(f.h.saturating_sub(1)) * f.w + 350u32.min(f.w.saturating_sub(1))) * 4) as usize;
+                    self.sample = f.bgra.get(i..i + 3).map_or([0; 3], |p| [p[0], p[1], p[2]]);
+                    if self.sample != old { self.lat_ms = t0.elapsed().as_secs_f64() * 1e3; self.lat_probe = None; }
+                }
+                if let Some(buf) = image::RgbaImage::from_raw(f.w, f.h, f.bgra) { // CEF paints BGRA, which is what gpui's RenderImage holds
+                    if let Some(old) = self.image.replace(Arc::new(RenderImage::new(vec![image::Frame::new(buf)]))) { self.retired.push(old); }
+                }
+            }
             if !self.bar_edit { let u = t.st.lock().unwrap().url.clone(); if u != self.bar_text { self.bar_text = u; } }
             if t.ready() { self.attach(); }
         }
@@ -427,6 +431,20 @@ impl Render for CefPage {
     }
 }
 impl CefPage {
+    fn osr_pixel(img: &RenderImage, x: u32, y: u32) -> [u8; 3] {
+        let sz = img.size(0);
+        let (w, h) = (sz.width.0.max(0) as u32, sz.height.0.max(0) as u32);
+        if w == 0 || h == 0 { return [0; 3] }
+        let i = ((y.min(h - 1) * w + x.min(w - 1)) * 4) as usize;
+        img.as_bytes(0).and_then(|b| b.get(i..i + 3)).map_or([0; 3], |p| [p[0], p[1], p[2]])
+    }
+    fn osr_stats(&self) -> (u32, u32, usize) {
+        let Some(img) = self.image.as_ref() else { return (0, 0, 0) };
+        let sz = img.size(0);
+        let (w, h) = (sz.width.0.max(0) as u32, sz.height.0.max(0) as u32);
+        let lit = img.as_bytes(0).map_or(0, |b| b.chunks_exact(4).step_by(97).filter(|p| p[0] < 240 || p[1] < 240 || p[2] < 240).count());
+        (w, h, lit)
+    }
     /// Scripted input for the e2e (`{"cef":{...}}` steps): goto, click at view-local logical px, type, handback, report. Answers the JSON the metric carries.
     pub fn script(&mut self, v: &serde_json::Value, cx: &mut Context<Self>) -> serde_json::Value {
         use serde_json::json;
@@ -441,11 +459,11 @@ impl CefPage {
         }
         if let Some(text) = v["type"].as_str() { self.take_over(); for c in text.chars() { if let Some(vk) = cef::vk(&c.to_string()) { t.key(0, 0, vk, vk, vk as u16); } let mut b = [0u16; 2]; for u in c.encode_utf16(&mut b) { t.key(2, 0, 0, 0, *u); } } return json!({"ok": true, "typed": text}) }
         if v["latency"].as_bool() == Some(true) && t.windowed() { t.probe_click(350, 350, self.lat_native.clone()); return json!({"ok": true, "latency": "probing"}) }
-        if v["latency"].as_bool() == Some(true) { self.lat_ms = -1.0; self.lat_probe = Some((std::time::Instant::now(), self.sample)); t.mouse_move(350, 350, 0, false); t.mouse_click(350, 350, 16, 0, false, 1); t.mouse_click(350, 350, 0, 0, true, 1); return json!({"ok": true, "latency": "probing"}) }
+        if v["latency"].as_bool() == Some(true) { self.sample = self.image.as_ref().map_or([0; 3], |img| Self::osr_pixel(img, 350, 350)); self.lat_ms = -1.0; self.lat_probe = Some((std::time::Instant::now(), self.sample)); t.mouse_move(350, 350, 0, false); t.mouse_click(350, 350, 16, 0, false, 1); t.mouse_click(350, 350, 0, 0, true, 1); return json!({"ok": true, "latency": "probing"}) }
         if v["handback"].as_bool() == Some(true) { self.hand_back(cx); return json!({"ok": true}) }
         // windowed: what Chromium's own window shows (its size, and its pixels read back from the window system)
         // (Windows and macOS: a GPU-composited child's pixels cannot be read back here, -1; the e2e checks the screen instead)
-        let (w, h, lit) = if t.windowed() { native::geometry(t.native()).map_or((0, 0, 0i64), |(r, _)| (r.w as u32, r.h as u32, if cfg!(target_os = "linux") { native::painted(t.native()) as i64 } else { -1 })) } else { let (w, h, l) = self.stats; (w, h, l as i64) };
+        let (w, h, lit) = if t.windowed() { native::geometry(t.native()).map_or((0, 0, 0i64), |(r, _)| (r.w as u32, r.h as u32, if cfg!(target_os = "linux") { native::painted(t.native()) as i64 } else { -1 })) } else { let (w, h, l) = self.osr_stats(); (w, h, l as i64) };
         let s = t.st.lock().unwrap();
         json!({"ok": true, "url": s.url, "title": s.title, "loading": s.loading, "frame": [w, h], "non_white_samples": lit, "taken": self.taken, "paints": t.paints.load(std::sync::atomic::Ordering::Relaxed), "click_to_pixel_ms": if t.windowed() { *self.lat_native.lock().unwrap() } else { self.lat_ms }, "resize_to_frame_ms": t.resize_ms(), "view_x": self.bounds.lock().unwrap().map_or(0., |b| f32::from(b.origin.x)), "view_y": self.bounds.lock().unwrap().map_or(0., |b| f32::from(b.origin.y)), "tabs": self.tabs.len(), "cdp_port": self.port, "pumped": cef::pumped(), "windowed": self.windowed(), "covered": self.covered, "active": self.active,
             "hwnds": hwnds(&t),
@@ -479,7 +497,7 @@ impl CefPage {
             /* i18n-ok: an e2e answer */ (o, _) => json!({"ok": false, "error": format!("unknown op {o}")}),
         };
         let mut r = r; r["op"] = op.into();
-        let (w, h, lit) = match self.tab() { Some(t) if t.windowed() => native::geometry(t.native()).map_or((0, 0, 0i64), |(r, _)| (r.w as u32, r.h as u32, if cfg!(target_os = "linux") { native::painted(t.native()) as i64 } else { -1 })), _ => { let (w, h, l) = self.stats; (w, h, l as i64) } };
+        let (w, h, lit) = match self.tab() { Some(t) if t.windowed() => native::geometry(t.native()).map_or((0, 0, 0i64), |(r, _)| (r.w as u32, r.h as u32, if cfg!(target_os = "linux") { native::painted(t.native()) as i64 } else { -1 })), _ => { let (w, h, l) = self.osr_stats(); (w, h, l as i64) } };
         if let Some(t) = self.tab() { let s = t.st.lock().unwrap(); r["url"] = s.url.clone().into(); r["title"] = s.title.clone().into(); r["loading"] = s.loading.into(); r["load_error"] = s.load_error.clone().into(); }
         r["tabs"] = self.tabs.len().into(); r["frame"] = json!([w, h]); r["non_white_samples"] = lit.into(); r["status"] = self.status.clone().into();
         r
