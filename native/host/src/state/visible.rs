@@ -14,16 +14,69 @@ fn num(st: &State, k: &str) -> u64 { get(st, k).parse().unwrap_or(0) }
 const ENDED: &str = "\u{1}ended:";
 fn bg_lines(v: &str) -> impl Iterator<Item = &str> { v.split('\n').filter(|l| !l.is_empty()) }
 fn doing(l: &str) -> &str { l.split('\t').nth(1).unwrap_or("") }
+struct StateIndex {
+    seq: u64,
+    tasks_len: usize,
+    asks_len: usize,
+    bots_len: usize,
+    open_task_parents: HashSet<String>,
+    task_children: HashSet<String>,
+    open_ask_threads: HashSet<String>,
+    bot_nav_threads: HashSet<String>,
+}
+
+fn with_index<R>(st: &State, f: impl FnOnce(&StateIndex) -> R) -> R {
+    thread_local! { static IX: std::cell::RefCell<HashMap<usize, StateIndex>> = Default::default(); }
+    let key = st as *const State as usize;
+    IX.with(|c| {
+        let mut c = c.borrow_mut();
+        let fresh = st.seq > 0 && c.get(&key).map_or(false, |ix| {
+            ix.seq == st.seq
+                && ix.tasks_len == st.tasks.len()
+                && ix.asks_len == st.asks.len()
+                && ix.bots_len == st.bots_nav.len()
+        });
+        if !fresh {
+            let mut open_task_parents = HashSet::new();
+            let mut task_children = HashSet::with_capacity(st.tasks.len());
+            for (p, ch, term, _) in st.tasks.values() {
+                if !*term { open_task_parents.insert(p.clone()); }
+                task_children.insert(ch.clone());
+            }
+            let open_ask_threads: HashSet<String> = st.asks.values()
+                .filter(|(_, open)| *open)
+                .map(|(th, _)| th.clone())
+                .collect();
+            let bot_nav_threads: HashSet<String> = st.bots_nav.values()
+                .filter(|b| !b.thread.is_empty())
+                .map(|b| b.thread.clone())
+                .collect();
+            if c.len() > 16 { c.clear(); }
+            c.insert(key, StateIndex {
+                seq: st.seq,
+                tasks_len: st.tasks.len(),
+                asks_len: st.asks.len(),
+                bots_len: st.bots_nav.len(),
+                open_task_parents,
+                task_children,
+                open_ask_threads,
+                bot_nav_threads,
+            });
+        }
+        f(c.get(&key).unwrap())
+    })
+}
+
 /// Work the thread owns runs after its turn: a background shell, monitor or subagent, a watch, a delegated task not finished, an order waited on.
 pub fn owns_work(st: &State, id: &str) -> bool {
     bg_lines(get(st, &format!("bg.{id}"))).any(|l| !doing(l).starts_with(ENDED))
         || bg_lines(get(st, &format!("watch.{id}"))).any(|l| !doing(l).starts_with(ENDED))
-        || st.tasks.values().any(|(p, _, term, _)| p == id && !*term)
+        || with_index(st, |ix| ix.open_task_parents.contains(id))
         || !get(st, &format!("order.wait.{id}")).is_empty()
 }
 /// The person is asked something: an open ask (approval, question, plan, browser), a permission pending, a sign-in or a secret it waits on.
 pub fn wants_person(st: &State, id: &str) -> bool {
-    st.asks.values().any(|(th, open)| *open && th == id)
+    with_index(st, |ix| ix.open_ask_threads.contains(id))
         || st.threads.get(id).map_or(false, |t| t.pending > 0)
         || !get(st, &format!("auth.wait.{id}")).is_empty()
         || secret_asks(st, id)
@@ -81,9 +134,10 @@ pub fn needs_you(word: &str, own: bool, looked: bool, settled: bool) -> bool { w
 /// a routine's run, a delegated child (its stop is its parent's to handle), or a thread a bot launched: backend chatter never shows. A bot's
 /// failure shows once, as its bot row's state.
 pub fn own(st: &State, id: &str) -> bool {
-    let bot = |th: &str| st.bot_threads_has(th) || st.bots_nav.values().any(|b| b.thread == th) || st.runs.contains_key(th);
+    let (is_bot_nav, is_task_child) = with_index(st, |ix| (ix.bot_nav_threads.contains(id), ix.task_children.contains(id)));
+    let bot = |th: &str| st.bot_threads_has(th) || (if th == id { is_bot_nav } else { with_index(st, |ix| ix.bot_nav_threads.contains(th)) }) || st.runs.contains_key(th);
     let backend = |th: &str| bot(th) || st.run_hidden(th) || th.starts_with("run") || th.starts_with("mailcoord-");
-    if backend(id) || st.swarm_of.contains_key(id) || st.tasks.values().any(|(_, c, _, _)| c == id) { return false }
+    if backend(id) || st.swarm_of.contains_key(id) || is_task_child { return false }
     // launched by another thread (`launch.<t>` = kind + launcher): the person's when its launcher is
     // the uberbot's chat works for the person: what it launches is theirs (a lane of a lead, a thread asked for); any other bot's is backend work
     let by = get(st, &format!("launch.{id}")); let by = by.get(1..).unwrap_or("");

@@ -271,15 +271,31 @@ pub fn folder_get(st: &State, fid: &str) -> Option<TaskFolder> {
 }
 
 /// All live task folders belonging to `project_key`, ordered by creation time then id.
+/// Indexed once per `(State, seq, settings.len())` so rendering many projects does not scan `st.settings` per project.
 pub fn folders_of(st: &State, project_key: &str) -> Vec<TaskFolder> {
     if project_key.is_empty() { return vec![] }
-    let mut out: Vec<TaskFolder> = st.settings.keys()
-        .filter_map(|k| k.strip_prefix(FOLDER_DEF))
-        .filter_map(|fid| folder_get(st, fid))
-        .filter(|f| f.project == project_key)
-        .collect();
-    out.sort_by(|a, b| a.at.cmp(&b.at).then_with(|| a.id.cmp(&b.id)));
-    out
+    thread_local! { static FOLDERS: std::cell::RefCell<HashMap<usize, (u64, usize, HashMap<String, Vec<TaskFolder>>)>> = Default::default(); }
+    let key = st as *const State as usize;
+    FOLDERS.with(|c| {
+        let mut c = c.borrow_mut();
+        let fresh = st.seq > 0 && c.get(&key).map_or(false, |(seq, n, _)| *seq == st.seq && *n == st.settings.len());
+        if !fresh {
+            let mut by_proj: HashMap<String, Vec<TaskFolder>> = HashMap::new();
+            for k in st.settings.keys() {
+                if let Some(fid) = k.strip_prefix(FOLDER_DEF) {
+                    if let Some(f) = folder_get(st, fid) {
+                        by_proj.entry(f.project.clone()).or_default().push(f);
+                    }
+                }
+            }
+            for list in by_proj.values_mut() {
+                list.sort_by(|a, b| a.at.cmp(&b.at).then_with(|| a.id.cmp(&b.id)));
+            }
+            if c.len() > 16 { c.clear(); }
+            c.insert(key, (st.seq, st.settings.len(), by_proj));
+        }
+        c.get(&key).and_then(|(_, _, m)| m.get(project_key)).cloned().unwrap_or_default()
+    })
 }
 
 /// When a task folder was collapsed (`sidebar.folder.fold.<fid>`), 0 for open.
