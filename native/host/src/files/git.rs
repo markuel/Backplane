@@ -457,12 +457,171 @@ pub async fn checkpoint_revert(cwd: &str, thread: &str, n: u64) -> String {
     };
     flat(go.await)
 }
+struct StepLockGuard(std::path::PathBuf);
+impl Drop for StepLockGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn step_spec_match(path: &str) -> Option<usize> {
+    let low = path.to_ascii_lowercase();
+    if low.ends_with(".pcbdoc") { return Some(1); }
+    if low.ends_with(".schdoc") { return Some(2); }
+    if low.ends_with(".prjpcb") { return Some(3); }
+    if let Some(ext) = path.rsplit_once(".kicad_").map(|(_, e)| e.as_bytes()) {
+        if ext.len() == 3
+            && matches!(ext[0], b'p' | b's')
+            && matches!(ext[1], b'c' | b'r')
+            && matches!(ext[2], b'b' | b'o' | b'h')
+        {
+            return Some(0);
+        }
+    }
+    None
+}
+
+/// Native Rust fast path for `step_capture` inside a normal git repository: avoids spawning
+/// `sh.exe`, `awk`, `xargs`, `find`, and repeated `git config --show-scope` / `git ls-files` calls.
+async fn step_capture_git(cwd: &str, name: &str, gd: &str, top: &str, pd: &str) -> String {
+    use std::path::{Path, PathBuf};
+    const ALL_SPECS: [&str; 4] = ["*.kicad_[ps][cr][boh]", ":(icase)*.pcbdoc", ":(icase)*.schdoc", ":(icase)*.prjpcb"];
+    const EXCLUDES: [&str; 8] = [
+        ":(exclude)*_autosave-*",
+        ":(exclude)*-backups/*",
+        ":(exclude,icase)History/*.schdoc",
+        ":(exclude,icase)*/History/*.schdoc",
+        ":(exclude,icase)History/*.pcbdoc",
+        ":(exclude,icase)*/History/*.pcbdoc",
+        ":(exclude,icase)History/*.prjpcb",
+        ":(exclude,icase)*/History/*.prjpcb",
+    ];
+    const STEP_AUTHOR: [(&str, &str); 4] = [
+        ("GIT_AUTHOR_NAME", "Backplane"),
+        ("GIT_AUTHOR_EMAIL", "backplane@localhost"),
+        ("GIT_COMMITTER_NAME", "Backplane"),
+        ("GIT_COMMITTER_EMAIL", "backplane@localhost"),
+    ];
+    let ref_name = format!("refs/backplane/checkpoints/{name}/steps");
+    // Serialize in-process per `(pd, name)` so concurrent captures for the same thread do not spin on mkdir.
+    static LOCKS: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<String, std::sync::Arc<tokio::sync::Mutex<()>>>>> = std::sync::OnceLock::new();
+    let lock_key = format!("{pd}\0{name}");
+    let mutex = LOCKS.get_or_init(Default::default).lock().unwrap()
+        .entry(lock_key).or_insert_with(|| std::sync::Arc::new(tokio::sync::Mutex::new(()))).clone();
+    let _in_proc = mutex.lock().await;
+
+    with_safe(cwd, async {
+        // Query tracked matches, untracked matches, and the previous step ref concurrently (3 calls instead of 10).
+        let mut ls_tracked = vec!["ls-files", "-z", "--"];
+        ls_tracked.extend_from_slice(&ALL_SPECS);
+        let mut ls_untracked = vec!["ls-files", "-z", "-o", "--exclude-standard", "--"];
+        ls_untracked.extend_from_slice(&ALL_SPECS);
+        let prev_args = ["rev-parse", "-q", "--verify", ref_name.as_str()];
+        let (tracked_r, untracked_r, prev_r) = tokio::join!(
+            run_ro(cwd, &ls_tracked),
+            run_ro(cwd, &ls_untracked),
+            run_ro(cwd, &prev_args),
+        );
+        let tracked: Vec<&str> = if tracked_r.code == 0 {
+            tracked_r.out.split('\0').filter(|s| !s.is_empty()).collect()
+        } else { vec![] };
+        let untracked: Vec<&str> = if untracked_r.code == 0 {
+            untracked_r.out.split('\0').filter(|s| !s.is_empty()).collect()
+        } else { vec![] };
+        let mut matched = [false; 4];
+        for p in tracked.iter().chain(untracked.iter()) {
+            if let Some(i) = step_spec_match(p) { matched[i] = true; }
+        }
+        let specs: Vec<&str> = ALL_SPECS.iter().enumerate().filter(|(i, _)| matched[*i]).map(|(_, s)| *s).collect();
+        if specs.is_empty() { return String::new(); }
+
+        let lock_dir = PathBuf::from(format!("{pd}/backplane-{name}.steps.lock"));
+        let mut acquired = false;
+        for _ in 0..600 {
+            if std::fs::create_dir(&lock_dir).is_ok() {
+                let _ = std::fs::write(lock_dir.join("pid"), std::process::id().to_string());
+                acquired = true;
+                break;
+            }
+            if let Ok(meta) = std::fs::metadata(&lock_dir) {
+                if meta.modified().ok().and_then(|m| m.elapsed().ok()).is_some_and(|e| e.as_secs() > 60) {
+                    let _ = std::fs::remove_dir_all(&lock_dir);
+                    continue;
+                }
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        if !acquired { return String::new(); }
+        let _guard = StepLockGuard(lock_dir);
+
+        let idx = format!("{pd}/backplane-{name}.steps.index");
+        let _ = std::fs::remove_file(format!("{idx}.lock"));
+
+        // Stage existing tracked design files first (matching `step.sh`'s `git add -f`).
+        let existing_tracked: Vec<&str> = tracked.iter().copied().filter(|p| Path::new(cwd).join(p).exists()).collect();
+        for chunk in existing_tracked.chunks(200) {
+            let mut a = vec!["add", "-f", "--"];
+            a.extend_from_slice(chunk);
+            let _ = run_idx(cwd, &idx, &a).await;
+        }
+        let mut add_a = vec!["add", "-A", "--"];
+        add_a.extend_from_slice(&specs);
+        add_a.extend_from_slice(&EXCLUDES);
+        let _ = run_idx(cwd, &idx, &add_a).await;
+
+        let wt = run_idx(cwd, &idx, &["write-tree"]).await;
+        if wt.code != 0 { return String::new(); }
+        let tree = wt.out.trim().to_string();
+        if tree.is_empty() { return String::new(); }
+
+        let prev = if prev_r.code == 0 { prev_r.out.trim().to_string() } else { String::new() };
+        if !prev.is_empty() {
+            let pt = run_ro(cwd, &["rev-parse", &format!("{prev}^{{tree}}")]).await;
+            if pt.code == 0 && pt.out.trim() == tree { return String::new(); }
+        } else if tree == "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
+            || tree == "6ef19b41225c5369f1c104d45d8d85efa9b057b53b14b4b9b939dd74decc5321"
+        {
+            return String::new();
+        }
+
+        let mut ct = vec!["commit-tree", "--no-gpg-sign", "-m", "backplane step"];
+        if !prev.is_empty() { ct.extend(["-p", prev.as_str()]); }
+        ct.push(tree.as_str());
+        let cr = run_env(cwd, &ct, &STEP_AUTHOR).await;
+        if cr.code != 0 { return String::new(); }
+        let c = cr.out.trim().to_string();
+        if c.is_empty() { return String::new(); }
+
+        let ur = if !prev.is_empty() {
+            run(cwd, &["update-ref", &ref_name, &c, &prev]).await
+        } else {
+            run(cwd, &["update-ref", &ref_name, &c, ""]).await
+        };
+        if ur.code != 0 { return String::new(); }
+
+        let mut dt = vec!["diff-tree", "-r", "-z", "--no-commit-id", "--name-status", "--root"];
+        if !prev.is_empty() { dt.push(prev.as_str()); }
+        dt.push(c.as_str());
+        let dr = run_ro(cwd, &dt).await;
+        format!("{c}\n{prev}\n{gd}\n{top}\n{}", if dr.code == 0 { dr.out } else { String::new() })
+    }).await
+}
+
 /// Git.step.capture: a step of the thread's KiCad files ("" when nothing changed); `reg` is the hub's history.trusted file.
 pub async fn step_capture(cwd: &str, thread: &str, reg: &str) -> String {
-    if !super::threadpath::absolute(cwd) { return String::new() } let r = sh(STEP, &[cwd, &b64url(thread), reg], "/", &[]).await; if r.code == 0 { r.out } else { String::new() } }
-/// Native helper for `refs` / `repo_dirs`: resolves `(git_common_dir, toplevel, is_git_repo)` directly via `git`
-/// without spawning `sh.exe` or `awk`.
-async fn resolve_repo_dirs(cwd: &str) -> Option<(String, String, bool)> {
+    if !super::threadpath::absolute(cwd) { return String::new() }
+    let name = b64url(thread);
+    if let Some((gd, top, pd, true)) = resolve_repo_dirs(cwd).await {
+        return step_capture_git(cwd, &name, &gd, &top, &pd).await;
+    }
+    // Non-git folder: fall back to `step.sh` for shadow `.backplane/history.git` inode trust registry handling.
+    let r = sh(STEP, &[cwd, &name, reg], "/", &[]).await;
+    if r.code == 0 { r.out } else { String::new() }
+}
+
+/// Native helper for `refs` / `repo_dirs` / `step_capture`: resolves `(git_common_dir, toplevel, abs_git_dir, is_git_repo)`
+/// directly via `git` without spawning `sh.exe` or `awk`.
+async fn resolve_repo_dirs(cwd: &str) -> Option<(String, String, String, bool)> {
     use std::path::{Component, Path, PathBuf};
     if !Path::new(cwd).is_dir() { return None }
     let norm = |p: &Path| -> String {
@@ -482,13 +641,14 @@ async fn resolve_repo_dirs(cwd: &str) -> Option<(String, String, bool)> {
             s
         }
     };
-    let r = proc_ro("git", &["rev-parse", "--show-toplevel", "--git-common-dir", "--show-cdup"], cwd, &[]).await;
+    let r = proc_ro("git", &["rev-parse", "--show-toplevel", "--git-common-dir", "--absolute-git-dir", "--show-cdup"], cwd, &[]).await;
     if r.code == 0 {
         let mut ls = r.out.lines();
         let mut top = ls.next().unwrap_or("").trim().to_string();
         let common_raw = ls.next().unwrap_or("").trim();
+        let abs_gd_raw = ls.next().unwrap_or("").trim();
         let cdup = ls.next().unwrap_or("").trim();
-        if !top.is_empty() && !common_raw.is_empty() {
+        if !top.is_empty() && !common_raw.is_empty() && !abs_gd_raw.is_empty() {
             // Preserve symlinked Unix paths (e.g. macOS `/var/...` vs `/private/var/...`) as `refs.sh` did.
             if top.starts_with('/') {
                 let lt = norm(&Path::new(cwd).join(cdup));
@@ -504,18 +664,20 @@ async fn resolve_repo_dirs(cwd: &str) -> Option<(String, String, bool)> {
                 Path::new(cwd).join(common_raw)
             };
             let gd = std::fs::canonicalize(&gd_path).map(|p| norm(&p)).unwrap_or_else(|_| norm(&gd_path));
-            return Some((gd, top, true));
+            let pd = norm(Path::new(abs_gd_raw));
+            return Some((gd, top, pd, true));
         }
     }
     let top = std::fs::canonicalize(cwd).map(|p| norm(&p)).unwrap_or_else(|_| norm(Path::new(cwd)));
-    Some((format!("{top}/.backplane/history.git"), top, false))
+    let gd = format!("{top}/.backplane/history.git");
+    Some((gd.clone(), top, gd, false))
 }
 
 /// Git.refs: what a file may be compared with (git dir, top, then `kind\tlabel\tcommit` lines). A pure read: killed with its future, so a
 /// caller's timeout (history.steps, #1110) leaves no git running.
 pub async fn refs(cwd: &str, thread: &str) -> String {
     if !super::threadpath::absolute(cwd) { return String::new() }
-    let Some((gd, top, is_repo)) = resolve_repo_dirs(cwd).await else { return String::new() };
+    let Some((gd, top, _, is_repo)) = resolve_repo_dirs(cwd).await else { return String::new() };
     let mut out = format!("{gd}\n{top}\n");
     if !is_repo { return out }
     let name = b64url(thread);
@@ -537,13 +699,15 @@ pub async fn refs(cwd: &str, thread: &str) -> String {
     }
     let turn_prefix = format!("refs/backplane/checkpoints/{name}/turn/");
     let snap_prefix = format!("refs/backplane/snapshots/{name}/");
+    let turn_args = ["for-each-ref", "--sort=-committerdate", "--format=turn%09%(refname)%09%(objectname)", turn_prefix.as_str()];
+    let snap_args = ["for-each-ref", "--sort=-committerdate", "--count=40", "--format=snap%09%(refname)%09%(objectname)", snap_prefix.as_str()];
     // Run the 5 independent read-only git queries concurrently.
     let (branches, tags, commits, turns, snaps) = tokio::join!(
         proc_ro("git", &["for-each-ref", "--sort=-committerdate", "--count=40", "--format=branch%09%(refname:short)%09%(objectname)", "refs/heads", "refs/remotes"], cwd, &[]),
         proc_ro("git", &["for-each-ref", "--sort=-creatordate", "--count=40", "--format=tag%09%(refname:short)%09%(if)%(*objectname)%(then)%(*objectname)%(else)%(objectname)%(end)", "refs/tags"], cwd, &[]),
         proc_ro("git", &["log", "-n", "40", "--format=commit%x09%h %s%x09%H", "--", "*.kicad_[ps]c[bh]"], cwd, &[]),
-        proc_ro("git", &["for-each-ref", "--sort=-committerdate", "--format=turn%09%(refname)%09%(objectname)", &turn_prefix], cwd, &[]),
-        proc_ro("git", &["for-each-ref", "--sort=-committerdate", "--count=40", "--format=snap%09%(refname)%09%(objectname)", &snap_prefix], cwd, &[]),
+        proc_ro("git", &turn_args, cwd, &[]),
+        proc_ro("git", &snap_args, cwd, &[]),
     );
     for r in [&branches, &tags, &commits, &turns] {
         if r.code == 0 { out.push_str(&r.out); }
@@ -568,7 +732,7 @@ pub async fn refs(cwd: &str, thread: &str) -> String {
 pub async fn repo_dirs(cwd: &str) -> String {
     if !super::threadpath::absolute(cwd) { return String::new() }
     match resolve_repo_dirs(cwd).await {
-        Some((gd, top, _)) => format!("{gd}\n{top}\n"),
+        Some((gd, top, _, _)) => format!("{gd}\n{top}\n"),
         None => String::new(),
     }
 }
