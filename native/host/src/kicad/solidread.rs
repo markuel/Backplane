@@ -71,15 +71,50 @@ fn solidcraft_cli_and_env(stage: &std::path::Path) -> Option<(std::path::PathBuf
     Some((cli, envs))
 }
 
-/// Convert `.sc`/`.solidcraft` and non-STEP CAD/mesh files straight to a cached GLB via bounded `solidcraft-cli run` for Mobile/Web 3D viewing.
-fn cad_to_cached_glb(path: &str) -> Option<String> {
-    let bytes = std::fs::read(path).ok()?;
+/// Stream-hash a file in 64 KiB chunks via SHA-256 without loading the entire file into RAM.
+fn sha256_file_hex(path: &str) -> Option<String> {
     use sha2::{Digest, Sha256};
-    let hash: String = Sha256::digest(&bytes).iter().map(|b| format!("{b:02x}")).collect();
+    use std::io::{BufReader, Read};
+    let f = std::fs::File::open(path).ok()?;
+    let mut reader = BufReader::with_capacity(64 * 1024, f);
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = reader.read(&mut buf).ok()?;
+        if n == 0 { break }
+        hasher.update(&buf[..n]);
+    }
+    Some(hasher.finalize().iter().map(|b| format!("{b:02x}")).collect())
+}
+
+/// Convert `.sc`/`.solidcraft` and non-STEP CAD/mesh files straight to a cached GLB via bounded `solidcraft-cli run` for Mobile/Web 3D viewing.
+/// Memoized by `(canonical_path, revision)` so unchanged files skip re-hashing and conversion.
+fn cad_to_cached_glb(path: &str) -> Option<String> {
+    static CACHE: std::sync::Mutex<Option<std::collections::HashMap<(String, String), String>>> = std::sync::Mutex::new(None);
+    let canon = std::fs::canonicalize(path)
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_else(|_| path.to_string());
+    let rev = revision(path);
+    if !rev.is_empty() {
+        let key = (canon.clone(), rev.clone());
+        let hit = CACHE.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|m| m.get(&key).cloned());
+        if let Some(glb) = hit {
+            if stepglb::have(&glb) { return Some(glb) }
+        }
+    }
+    let hash = sha256_file_hex(path)?;
     let dir = stepglb::cache_dir();
     let _ = std::fs::create_dir_all(&dir);
     let glb_path = in_dir(&dir, &format!("sc-{hash}.glb"));
-    if stepglb::have(&glb_path) { return Some(glb_path) }
+    if stepglb::have(&glb_path) {
+        if !rev.is_empty() {
+            let mut g = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+            let m = g.get_or_insert_with(Default::default);
+            if m.len() > 4096 { m.clear() }
+            m.insert((canon, rev), glb_path.clone());
+        }
+        return Some(glb_path);
+    }
     let stage = stepglb::stage(&glb_path, "sc-").ok()?;
     let Some((cli, sc_env)) = solidcraft_cli_and_env(&stage) else {
         let _ = std::fs::remove_dir_all(&stage);
@@ -98,7 +133,17 @@ fn cad_to_cached_glb(path: &str) -> Option<String> {
         .unwrap_or(false);
     if ok { let _ = crate::plat::fs::rename(&tmp_glb, &glb_path); }
     let _ = std::fs::remove_dir_all(&stage);
-    stepglb::have(&glb_path).then_some(glb_path)
+    if stepglb::have(&glb_path) {
+        if !rev.is_empty() {
+            let mut g = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+            let m = g.get_or_insert_with(Default::default);
+            if m.len() > 4096 { m.clear() }
+            m.insert((canon, rev), glb_path.clone());
+        }
+        Some(glb_path)
+    } else {
+        None
+    }
 }
 /// FS.revision with Pv.cache.revision: the exact revision of a file as a name ("" when it has none)
 fn revision(path: &str) -> String {
@@ -135,13 +180,11 @@ pub fn glb_at(kind: u32, path: &str, fine: Option<[f64; 6]>) -> String {
 /// A STEP's mesh in the cache by the file's content: the sha256 of its bytes, read once a revision of the file (memoized by its exact
 /// revision for the process).
 fn step_by_content(dir: &str, path: &str) -> Option<String> {
-    use sha2::{Digest, Sha256};
     static KEYS: std::sync::Mutex<Option<std::collections::HashMap<(String, String), String>>> = std::sync::Mutex::new(None);
     let at = (path.to_string(), revision(path));
     if at.1.is_empty() { return None }
     if let Some(k) = KEYS.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|m| m.get(&at)) { return Some(in_dir(dir, &format!("step7-{k}.normal.glb"))) }
-    let bytes = std::fs::read(path).ok()?;
-    let k: String = Sha256::digest(&bytes).iter().map(|b| format!("{b:02x}")).collect();
+    let k = sha256_file_hex(path)?;
     let mut g = KEYS.lock().unwrap_or_else(|e| e.into_inner()); let m = g.get_or_insert_with(Default::default);
     if m.len() > 4096 { m.clear() }
     m.insert(at, k.clone());

@@ -2,7 +2,9 @@
 //! files (their `.subckt` and `.model` names and pin order, where a part's model is found on this machine, how a fetched one is kept
 //! with its source) and a simulation's problems as one line each with what to do next. Pure, tested here.
 use serde_json::{json, Value};
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
 
 // ---- values ----------------------------------------------------------------------------------------------------------------
 
@@ -136,21 +138,53 @@ pub fn unusable(text: &str) -> Option<String> {
     if text.chars().take(4000).filter(|c| *c == '\u{fffd}' || (c.is_control() && !matches!(c, '\n' | '\r' | '\t'))).count() > 20 { return Some("this is not text (an archive or a binary model): unpack it and give the .lib, .mod, .cir or .sub inside".into()) }
     None
 }
+fn starts_directive(l: &str) -> bool {
+    let b = l.as_bytes();
+    (b.len() >= 7 && b[..7].eq_ignore_ascii_case(b".subckt") && (b.len() == 7 || b[7] == b' '))
+        || (b.len() >= 6 && b[..6].eq_ignore_ascii_case(b".model") && (b.len() == 6 || b[6] == b' '))
+}
+fn flush_directive(l: &str, out: &mut Vec<ModelDef>, seen_models: &mut HashSet<String>) {
+    let b = l.as_bytes();
+    if b.len() >= 8 && b[..8].eq_ignore_ascii_case(b".subckt ") {
+        let mut it = l.split_whitespace().skip(1);
+        let Some(name) = it.next() else { return };
+        let pins: Vec<String> = it.take_while(|t| !t.contains('=') && !t.eq_ignore_ascii_case("params:")).map(String::from).collect();
+        out.push(ModelDef { name: name.into(), subckt: true, pins, ty: String::new() });
+    } else if b.len() >= 7 && b[..7].eq_ignore_ascii_case(b".model ") {
+        let rest = l[7..].trim().replacen('(', " ", 1);
+        let mut it = rest.split_whitespace();
+        let Some(name) = it.next() else { return };
+        let ty = it.next().unwrap_or("").trim_end_matches(')').to_ascii_uppercase();
+        if seen_models.insert(name.to_ascii_lowercase()) {
+            out.push(ModelDef { name: name.into(), subckt: false, pins: vec![], ty });
+        }
+    }
+}
 /// The `.subckt` and `.model` definitions of a SPICE file, in order (continuation lines joined, comments dropped, nested ones included).
 pub fn models_in(text: &str) -> Vec<ModelDef> {
-    let mut lines: Vec<String> = vec![];
-    for l in text.lines() { let l = l.trim(); if l.is_empty() || l.starts_with('*') { continue }
-        let l = l.split(" ;").next().unwrap_or(l).split(" $ ").next().unwrap_or(l).trim_end();
-        match l.strip_prefix('+') { Some(more) if !lines.is_empty() => { let last = lines.last_mut().unwrap(); last.push(' '); last.push_str(more.trim()) } _ => lines.push(l.to_string()) } }
     let mut out = vec![];
-    for l in lines {
-        let low = l.to_ascii_lowercase();
-        if low.starts_with(".subckt ") { let mut it = l.split_whitespace().skip(1); let Some(name) = it.next() else { continue };
-            let pins: Vec<String> = it.take_while(|t| !t.contains('=') && !t.eq_ignore_ascii_case("params:")).map(String::from).collect();
-            out.push(ModelDef { name: name.into(), subckt: true, pins, ty: String::new() }) }
-        else if low.starts_with(".model ") { let rest = l[7..].trim().replacen('(', " ", 1); let mut it = rest.split_whitespace(); let Some(name) = it.next() else { continue };
-            let ty = it.next().unwrap_or("").trim_end_matches(')').to_ascii_uppercase();
-            if !out.iter().any(|m: &ModelDef| !m.subckt && m.name.eq_ignore_ascii_case(name)) { out.push(ModelDef { name: name.into(), subckt: false, pins: vec![], ty }) } }
+    let mut seen_models: HashSet<String> = HashSet::new();
+    let mut active: Option<String> = None;
+    for l in text.lines() {
+        let l = l.trim();
+        if l.is_empty() || l.starts_with('*') { continue }
+        let l = l.split(" ;").next().unwrap_or(l).split(" $ ").next().unwrap_or(l).trim_end();
+        if let Some(more) = l.strip_prefix('+') {
+            if let Some(buf) = active.as_mut() {
+                buf.push(' ');
+                buf.push_str(more.trim());
+            }
+            continue;
+        }
+        if let Some(stmt) = active.take() {
+            flush_directive(&stmt, &mut out, &mut seen_models);
+        }
+        if starts_directive(l) {
+            active = Some(l.to_string());
+        }
+    }
+    if let Some(stmt) = active.take() {
+        flush_directive(&stmt, &mut out, &mut seen_models);
     }
     out
 }
@@ -172,36 +206,159 @@ pub fn file_warnings(text: &str) -> Vec<String> {
     out
 }
 fn norm(s: &str) -> String { s.chars().filter(|c| c.is_ascii_alphanumeric()).map(|c| c.to_ascii_uppercase()).collect() }
+fn name_fit_norm(m: &str, p: &str) -> u8 {
+    if m.is_empty() || p.is_empty() { return 0 }
+    if m == p { 2 } else if (p.starts_with(m) && m.len() >= 4) || (m.starts_with(p) && p.len() >= 4) { 1 } else { 0 }
+}
 /// How well a model's name fits a part's name (its value, MPN or library entry): 2 the same, 1 one starts with the other (LM358DR and
 /// LM358; TL072 and TL072_TI) with four characters or more in common, 0 not.
 pub fn name_fit(model: &str, part: &str) -> u8 {
-    let (m, p) = (norm(model), norm(part)); if m.is_empty() || p.is_empty() { return 0 }
-    if m == p { 2 } else if (p.starts_with(&m) && m.len() >= 4) || (m.starts_with(&p) && p.len() >= 4) { 1 } else { 0 }
+    name_fit_norm(&norm(model), &norm(part))
 }
 const MODEL_EXT: &[&str] = &["lib", "mod", "cir", "sub", "spice", "sp", "model", "ckt"];
 pub fn is_model_file(p: &Path) -> bool { p.extension().and_then(|e| e.to_str()).is_some_and(|e| MODEL_EXT.iter().any(|x| e.eq_ignore_ascii_case(x))) }
+
+type ScanCache = HashMap<PathBuf, (u128, u64, Option<Vec<ModelDef>>)>;
+fn scan_cache() -> &'static Mutex<ScanCache> {
+    static C: OnceLock<Mutex<ScanCache>> = OnceLock::new();
+    C.get_or_init(Default::default)
+}
+
 /// The model files of a folder: its own, and those under `sim/`, `models/`, `spice/` and `sim/models/` (to `depth`), at most 400 files
-/// of 8 MB each, with what each defines.
+/// of 8 MB each, with what each defines (cached per file by path, mtime, and byte length).
 pub fn scan(dir: &Path, depth: u32) -> Vec<(PathBuf, Vec<ModelDef>)> {
-    fn walk(d: &Path, depth: u32, all: bool, out: &mut Vec<PathBuf>) {
+    fn walk(d: &Path, depth: u32, all: bool, out: &mut Vec<(PathBuf, u128, u64)>) {
         let mut es: Vec<PathBuf> = std::fs::read_dir(d).into_iter().flatten().flatten().map(|e| e.path()).collect(); es.sort();
         for p in es { if out.len() >= 400 { return }
             let name = p.file_name().map(|n| n.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
             if p.is_dir() { if depth > 0 && !name.starts_with('.') && (all || matches!(name.as_str(), "sim" | "models" | "spice" | "simulation" | "lib" | "libs")) { walk(&p, depth - 1, true, out) } }
-            else if is_model_file(&p) && p.metadata().map_or(false, |m| m.len() <= 8 << 20) { out.push(p) } }
+            else if is_model_file(&p) {
+                if let Ok(m) = p.metadata() {
+                    if m.len() <= 8 << 20 {
+                        let mtime_ns = m.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_nanos());
+                        out.push((p, mtime_ns, m.len()));
+                    }
+                }
+            }
+        }
     }
     let mut files = vec![]; walk(dir, depth, false, &mut files);
-    files.into_iter().filter_map(|p| { let t = String::from_utf8_lossy(&std::fs::read(&p).ok()?).into_owned(); if unusable(&t).is_some() { return None } let m = models_in(&t); (!m.is_empty()).then_some((p, m)) }).collect()
+    let mut result = Vec::new();
+    for (p, mtime_ns, len) in files {
+        if mtime_ns != 0 {
+            let hit = scan_cache().lock().unwrap().get(&p).filter(|(mt, l, _)| *mt == mtime_ns && *l == len).map(|(_, _, d)| d.clone());
+            if let Some(cached) = hit {
+                if let Some(defs) = cached { result.push((p, defs)); }
+                continue;
+            }
+        }
+        let Ok(bytes) = std::fs::read(&p) else { continue };
+        let t = String::from_utf8_lossy(&bytes);
+        let parsed = if unusable(&t).is_some() { None } else { let m = models_in(&t); (!m.is_empty()).then_some(m) };
+        if mtime_ns != 0 {
+            let mut cache = scan_cache().lock().unwrap();
+            if cache.len() >= 4096 { cache.clear(); }
+            cache.insert(p.clone(), (mtime_ns, len, parsed.clone()));
+        }
+        if let Some(defs) = parsed { result.push((p, defs)); }
+    }
+    result
 }
 /// Where a model was found: the file, the definition, how well its name fits, and which step of the lookup found it.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Found { pub file: String, pub def: ModelDef, pub fit: u8, pub source: &'static str }
 impl Found { pub fn row(&self) -> Value { let mut r = self.def.row(); r["file"] = json!(self.file); r["from"] = json!(self.source); if self.fit < 2 { r["name_fit"] = json!("near") } r } }
+
+struct IndexEntry {
+    norm: String,
+    file: String,
+    source: &'static str,
+    def: ModelDef,
+    order: usize,
+}
+/// Pre-normalized lookup index over scanned SPICE library definitions.
+#[derive(Default)]
+pub struct ModelIndex {
+    entries: Vec<IndexEntry>,
+    by_norm: HashMap<String, Vec<usize>>,
+    sorted: Vec<usize>,
+}
+impl ModelIndex {
+    pub fn build(scanned: Vec<(String, &'static str, Vec<ModelDef>)>) -> Self {
+        let mut entries = Vec::new();
+        let mut by_norm: HashMap<String, Vec<usize>> = HashMap::new();
+        for (file, source, defs) in scanned {
+            for def in defs {
+                let n = norm(&def.name);
+                if n.is_empty() { continue }
+                let idx = entries.len();
+                by_norm.entry(n.clone()).or_default().push(idx);
+                entries.push(IndexEntry { norm: n, file: file.clone(), source, def, order: idx });
+            }
+        }
+        let mut sorted: Vec<usize> = (0..entries.len()).collect();
+        sorted.sort_unstable_by(|&a, &b| entries[a].norm.cmp(&entries[b].norm).then(a.cmp(&b)));
+        Self { entries, by_norm, sorted }
+    }
+    pub fn lookup(&self, names: &[&str]) -> Vec<Found> {
+        let norm_names: Vec<String> = names.iter().map(|n| norm(n)).filter(|n| !n.is_empty()).collect();
+        if norm_names.is_empty() || self.entries.is_empty() { return vec![] }
+        let mut best: HashMap<usize, u8> = HashMap::new();
+        let mut record = |idx: usize, fit: u8| {
+            best.entry(idx).and_modify(|f| { if fit > *f { *f = fit } }).or_insert(fit);
+        };
+        for p in &norm_names {
+            if let Some(idxs) = self.by_norm.get(p.as_str()) {
+                for &idx in idxs { record(idx, 2); }
+            }
+            if p.len() > 4 {
+                for k in 4..p.len() {
+                    if let Some(idxs) = self.by_norm.get(&p[..k]) {
+                        for &idx in idxs { record(idx, 1); }
+                    }
+                }
+            }
+            if p.len() >= 4 {
+                let start = self.sorted.partition_point(|&idx| self.entries[idx].norm.as_str() < p.as_str());
+                for &idx in &self.sorted[start..] {
+                    if !self.entries[idx].norm.starts_with(p.as_str()) { break }
+                    if self.entries[idx].norm.len() > p.len() { record(idx, 1); }
+                }
+            }
+        }
+        let mut cands: Vec<(usize, u8)> = best.into_iter().collect();
+        cands.sort_unstable_by(|&(ai, af), &(bi, bf)| {
+            let (ae, be) = (&self.entries[ai], &self.entries[bi]);
+            bf.cmp(&af)
+                .then((ae.source != "project").cmp(&(be.source != "project")))
+                .then(ae.order.cmp(&be.order))
+        });
+        let mut out: Vec<Found> = Vec::with_capacity(3);
+        for (idx, fit) in cands {
+            let e = &self.entries[idx];
+            if !out.iter().any(|f| f.file == e.file && f.def.name == e.def.name) {
+                out.push(Found { file: e.file.clone(), def: e.def.clone(), fit, source: e.source });
+                if out.len() >= 3 { break }
+            }
+        }
+        out
+    }
+}
+
 /// The models that fit one of a part's names among scanned files (`source`: project, library, kicad), best first, three at most.
 pub fn lookup(names: &[&str], scanned: &[(String, &'static str, Vec<ModelDef>)]) -> Vec<Found> {
+    let norm_names: Vec<String> = names.iter().map(|n| norm(n)).filter(|n| !n.is_empty()).collect();
+    if norm_names.is_empty() { return vec![] }
     let mut out: Vec<Found> = vec![];
-    for (file, source, defs) in scanned { for d in defs { let fit = names.iter().map(|n| name_fit(&d.name, n)).max().unwrap_or(0);
-        if fit > 0 && !out.iter().any(|f| f.file == *file && f.def.name == d.name) { out.push(Found { file: file.clone(), def: d.clone(), fit, source }) } } }
+    for (file, source, defs) in scanned {
+        for d in defs {
+            let dm = norm(&d.name);
+            let fit = norm_names.iter().map(|p| name_fit_norm(&dm, p)).max().unwrap_or(0);
+            if fit > 0 && !out.iter().any(|f| f.file == *file && f.def.name == d.name) {
+                out.push(Found { file: file.clone(), def: d.clone(), fit, source });
+            }
+        }
+    }
     out.sort_by(|a, b| b.fit.cmp(&a.fit).then((a.source != "project").cmp(&(b.source != "project")))); out.truncate(3); out
 }
 /// A file name for a fetched model: what was asked, else the last part of its URL, else its first definition, kept to plain characters

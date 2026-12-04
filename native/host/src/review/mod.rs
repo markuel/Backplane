@@ -109,12 +109,18 @@ pub fn newest_outputs(root: &Path) -> (Option<checks::Outputs>, Option<(String, 
 
 /// The deterministic checkers that read only files (no kicad-cli): fab, bom, outputs, assembly, mech. `bom_lines` is the published BOM.
 pub fn run_files(home: &Path, root: &Path, bom_lines: &[Value]) -> (Vec<Finding>, Vec<String>) {
+    let (out, skipped, _) = run_files_with_fills(home, root, bom_lines);
+    (out, skipped)
+}
+
+fn run_files_with_fills(home: &Path, root: &Path, bom_lines: &[Value]) -> (Vec<Finding>, Vec<String>, Option<bool>) {
     let (fab_files, pcb, pro, pcb_path) = read_files(root);
     let mut out: Vec<Finding> = vec![]; let mut skipped: Vec<String> = vec![];
     let c = fab::choice(root);
     let parsed: Vec<(String, Value)> = fab_files.iter().filter_map(|(p, t)| Some((p.clone(), serde_json::from_str::<Value>(t).ok()?))).collect();
     let board_fab = parsed.iter().find(|(_, j)| fab::model::KINDS.contains(&j["kind"].as_str().unwrap_or("")) && j["order"] != false);
     let u = if pcb.is_empty() { checks::Usage::default() } else { checks::usage(&pcb) };
+    let has_fills = if pcb_path.is_empty() { None } else { Some(u.has_fills) };
     match fab::store::load(home, &c.fab) {
         Some(p) if !pcb_path.is_empty() => {
             if let Some((dru, plan)) = fab::drc_plan(root, &p, &c) { let rel = dru.strip_prefix(root).unwrap_or(&dru).to_string_lossy().into_owned(); out.extend(checks::drc_section(&plan, &std::fs::read_to_string(&dru).unwrap_or_default(), &rel)) }
@@ -138,7 +144,7 @@ pub fn run_files(home: &Path, root: &Path, bom_lines: &[Value]) -> (Vec<Finding>
     let (f, s) = checks::mech(&parsed); out.extend(f); skipped.extend(s);
     let _ = pro;
     fd::assign_ids(&mut out);
-    (out, skipped)
+    (out, skipped, has_fills)
 }
 
 /// The newest outputs in mfg/ against a fresh export of the board (kicad-cli with the board's own plot settings, into the hub's cache):
@@ -218,29 +224,41 @@ async fn drc_erc(hub: &Arc<Hub>, pro: &str, wait: bool) -> (Vec<Finding>, Vec<St
 /// Fab.review.run: a run of the scope ("save": the file checks only; "full" and "order": DRC and ERC fresh too), kept, written and published.
 pub async fn run(hub: &Arc<Hub>, root: &Path, scope: &str) -> Result<Value, String> {
     let t0 = crate::hub::now_ms();
-    let pro = crate::files::kicad::project::read(&root.to_string_lossy()).pro;
-    let bom_lines: Vec<Value> = if pro.is_empty() { vec![] } else { bom_lines(hub, &pro, if scope == "save" { 0 } else { 20 }).await };
-    let (home, r) = (hub.cfg.home.clone(), root.to_path_buf());
-    let (mut fs, mut skipped): (Vec<Finding>, Vec<String>) = tokio::task::spawn_blocking(move || run_files(&home, &r, &bom_lines)).await.map_err(|_| "the review failed".to_string())?;
-    let mut rev = Value::Null;
-    if !pro.is_empty() {
-        if scope == "save" {
-            skipped.push("DRC and ERC: run beside the design (the Checks panel); a full review waits for them fresh".into());
-            let pcb = crate::files::kicad::project::read(&root.to_string_lossy()).pcb;
-            let (g, gs) = stockdrc::check(hub, &pro, &pcb, None, false).await; fs.extend(g); skipped.extend(gs);
-        }
-        else {
-            let (d, s, r) = drc_erc(hub, &pro, true).await;
-            // the runtime's DRC is compared only when it ran fresh (a DRC skipped is said in `s`)
-            let drc_fresh = !s.iter().any(|x| x.starts_with("DRC")) && !r["drc"].is_null();
-            let own: Vec<Finding> = d.iter().filter(|f| f.source == "drc").cloned().collect();
-            let pcb = crate::files::kicad::project::read(&root.to_string_lossy()).pcb;
-            let (g, gs) = stockdrc::check(hub, &pro, &pcb, drc_fresh.then_some(&own[..]), true).await;
-            let mut d = d; d.extend(g); d.extend(fs); fs = d; skipped.extend(s); skipped.extend(gs); rev = r;
-            let (o, s) = outputs_fresh(hub, root).await; fs.extend(o); skipped.extend(s);
-            skipped.retain(|x| !x.starts_with("Outputs against the board: a fresh export"));
-        }
-    }
+    let proj = crate::files::kicad::project::read(&root.to_string_lossy());
+    let (pro, pcb) = (proj.pro, proj.pcb);
+    let (fs, mut skipped, rev): (Vec<Finding>, Vec<String>, Value) = if pro.is_empty() {
+        let (home, r) = (hub.cfg.home.clone(), root.to_path_buf());
+        let (fs, skipped, _) = tokio::task::spawn_blocking(move || run_files_with_fills(&home, &r, &[])).await.map_err(|_| "the review failed".to_string())?;
+        (fs, skipped, Value::Null)
+    } else if scope == "save" {
+        let bl = bom_lines(hub, &pro, 0).await;
+        let (home, r) = (hub.cfg.home.clone(), root.to_path_buf());
+        let (mut fs, mut skipped, has_fills) = tokio::task::spawn_blocking(move || run_files_with_fills(&home, &r, &bl)).await.map_err(|_| "the review failed".to_string())?;
+        skipped.push("DRC and ERC: run beside the design (the Checks panel); a full review waits for them fresh".into());
+        let (g, gs) = stockdrc::check_with_fills(hub, &pro, &pcb, None, false, has_fills).await;
+        fs.extend(g); skipped.extend(gs);
+        (fs, skipped, Value::Null)
+    } else {
+        let files_fut = async {
+            let bl = bom_lines(hub, &pro, 20).await;
+            let (home, r) = (hub.cfg.home.clone(), root.to_path_buf());
+            tokio::task::spawn_blocking(move || run_files_with_fills(&home, &r, &bl)).await.map_err(|_| "the review failed".to_string())
+        };
+        let (files_res, (d, s, r), (o, os)) = tokio::join!(
+            files_fut,
+            drc_erc(hub, &pro, true),
+            outputs_fresh(hub, root),
+        );
+        let (fs, mut skipped, has_fills) = files_res?;
+        // the runtime's DRC is compared only when it ran fresh (a DRC skipped is said in `s`)
+        let drc_fresh = !s.iter().any(|x| x.starts_with("DRC")) && !r["drc"].is_null();
+        let own: Vec<Finding> = d.iter().filter(|f| f.source == "drc").cloned().collect();
+        let (g, gs) = stockdrc::check_with_fills(hub, &pro, &pcb, drc_fresh.then_some(&own[..]), true, has_fills).await;
+        let mut out = d; out.extend(g); out.extend(fs); out.extend(o);
+        skipped.extend(s); skipped.extend(gs); skipped.extend(os);
+        skipped.retain(|x| !x.starts_with("Outputs against the board: a fresh export"));
+        (out, skipped, r)
+    };
     if scope == "save" { skipped.push("Agent-judged checks (datasheets against footprints): on demand and before an order".into()) }
     let r = root.to_path_buf(); let (scope2, skipped2) = (scope.to_string(), skipped.clone());
     let v = tokio::task::spawn_blocking(move || -> Result<Value, String> {

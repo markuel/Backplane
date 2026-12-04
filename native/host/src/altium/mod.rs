@@ -17,7 +17,7 @@ pub mod board3d;
 pub mod write;
 
 use std::collections::HashMap;
-use std::io::{Cursor, Read};
+use std::io::{Cursor, Read, Seek};
 
 /// Test reference for the 3D reader (board3d.rs): KiCad's own importer (`kicad-cli pcb import --format altium`, KiCad 10) turns the
 /// board into a .kicad_pcb kept in `dir`, keyed by the file's path, time and size. Ok: the converted board's path. The hub draws an
@@ -74,13 +74,22 @@ pub fn kind(path: &str) -> Option<Kind> {
 pub fn is_altium(path: &str) -> bool { kind(path).is_some() }
 
 /// An opened compound file: its streams by path ("FileHeader", "Tracks6/Data").
-pub struct Doc { cf: cfb::CompoundFile<Cursor<Vec<u8>>> }
-impl Doc {
+pub struct Doc<R = Cursor<Vec<u8>>> { cf: cfb::CompoundFile<R> }
+impl Doc<Cursor<Vec<u8>>> {
     pub fn open(bytes: Vec<u8>) -> Option<Doc> {
         if !is_cfb(&bytes) { return None }
         cfb::CompoundFile::open(Cursor::new(bytes)).ok().map(|cf| Doc { cf })
     }
     pub fn read(path: &str) -> Option<Doc> { std::fs::read(path).ok().and_then(Doc::open) }
+}
+impl<'a> Doc<Cursor<&'a [u8]>> {
+    /// Open a compound file directly from a borrowed byte slice without copying the buffer.
+    pub fn open_slice(bytes: &'a [u8]) -> Option<Doc<Cursor<&'a [u8]>>> {
+        if !is_cfb(bytes) { return None }
+        cfb::CompoundFile::open(Cursor::new(bytes)).ok().map(|cf| Doc { cf })
+    }
+}
+impl<R: Read + Seek> Doc<R> {
     /// A stream's bytes; None when the file has no such stream.
     pub fn stream(&mut self, path: &str) -> Option<Vec<u8>> {
         let p = format!("/{path}");

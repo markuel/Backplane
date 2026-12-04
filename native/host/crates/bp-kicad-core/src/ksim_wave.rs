@@ -5,6 +5,7 @@
 //!
 //! Units: what the vector has (volts, amperes, seconds, hertz); gains in dB, phases in degrees, overshoot and duty in percent.
 use serde_json::{json, Value};
+use std::borrow::Cow;
 
 /// One vector over its sweep axis. `im`: the imaginary part of a complex vector (an AC analysis). `log`: the axis is a frequency, so
 /// places between samples are found along log x.
@@ -93,20 +94,20 @@ impl Sig {
     }
     fn rising(&self) -> bool { self.x.windows(2).all(|w| w[1] >= w[0]) }
     /// The part between `from` and `to` (each defaulting to the data's end), with a point on each edge.
-    pub fn window(&self, from: Option<f64>, to: Option<f64>) -> Result<Sig, String> {
+    pub fn window(&self, from: Option<f64>, to: Option<f64>) -> Result<Cow<'_, Sig>, String> {
         self.ok()?;
-        if from.is_none() && to.is_none() { return Ok(self.clone()) }
+        if from.is_none() && to.is_none() { return Ok(Cow::Borrowed(self)) }
         if !self.rising() { return Err("the axis is not increasing (a nested sweep): a window needs one sweep".into()) }
         let (a, b) = (self.x[0], self.x[self.len() - 1]);
         let (lo, hi) = (from.unwrap_or(a).max(a), to.unwrap_or(b).min(b));
         if !(lo <= hi) { return Err(format!("the window {}..{} is outside the data ({a:e}..{b:e})", from.unwrap_or(a), to.unwrap_or(b))) }
         let mut w = Sig { x: vec![], y: vec![], im: self.im.as_ref().map(|_| vec![]), log: self.log };
-        let mut push = |w: &mut Sig, x: f64| { w.x.push(x); w.y.push(value_at(&self.x, &self.y, x, self.log).unwrap_or(0.0));
+        let push = |w: &mut Sig, x: f64| { w.x.push(x); w.y.push(value_at(&self.x, &self.y, x, self.log).unwrap_or(0.0));
             if let (Some(wi), Some(si)) = (w.im.as_mut(), self.im.as_ref()) { wi.push(value_at(&self.x, si, x, self.log).unwrap_or(0.0)) } };
         push(&mut w, lo);
         for i in 0..self.len() { if self.x[i] > lo && self.x[i] < hi { w.x.push(self.x[i]); w.y.push(self.y[i]); if let (Some(wi), Some(si)) = (w.im.as_mut(), self.im.as_ref()) { wi.push(si[i]) } } }
         if hi > lo { push(&mut w, hi) }
-        Ok(w)
+        Ok(Cow::Owned(w))
     }
     pub fn span(&self) -> f64 { self.x[self.len() - 1] - self.x[0] }
     pub fn min(&self) -> f64 { self.y[arg_min(&self.y)] }
@@ -197,7 +198,8 @@ fn unity(s: &Sig, p: &Value) -> Result<f64, String> {
 /// A noise density integrated between two frequencies, RMS. Between samples the density follows a power law (a straight line on the
 /// log-log plot), so a 1/f or a one-pole roll-off is integrated as it is, not as a staircase of a few points a decade.
 pub fn noise_rms(s: &Sig, from: Option<f64>, to: Option<f64>, power: bool) -> Result<f64, String> {
-    let w = s.window(from, to)?; let d: Vec<f64> = if power { w.y.clone() } else { w.y.iter().map(|v| v * v).collect() };
+    let w = s.window(from, to)?;
+    let d: Cow<'_, [f64]> = if power { Cow::Borrowed(&w.y) } else { Cow::Owned(w.y.iter().map(|v| v * v).collect()) };
     let mut sum = 0.0;
     for i in 1..w.len() {
         let (f1, f2, s1, s2) = (w.x[i - 1], w.x[i], d[i - 1], d[i]);
@@ -212,7 +214,7 @@ pub fn noise_rms(s: &Sig, from: Option<f64>, to: Option<f64>, power: bool) -> Re
 pub fn measure(name: &str, p: &Value, sig: &Sig) -> Result<Value, String> {
     sig.ok()?;
     if name == "noise_rms" { return noise_rms(sig, num(p, "from"), num(p, "to"), p["power"] == true).map(|v| json!(v)) }
-    let s = &sig.window(num(p, "from"), num(p, "to"))?; let ac = s.im.is_some();
+    let w = sig.window(num(p, "from"), num(p, "to"))?; let s: &Sig = w.as_ref(); let ac = s.im.is_some();
     let n = |v: f64| if v.is_finite() { Ok(json!(v)) } else { Err(format!("{name} is not a number here (a zero or an empty vector)")) };
     let at = |what: &str| -> Result<f64, String> { let x = need(p, "x", what)?; if x < s.x[0] || x > s.x[s.len() - 1] { return Err(format!("x = {x:e} is outside the data ({:e}..{:e})", s.x[0], s.x[s.len() - 1])) } Ok(x) };
     match name {
@@ -222,7 +224,9 @@ pub fn measure(name: &str, p: &Value, sig: &Sig) -> Result<Value, String> {
         "phase_at" => n(value_at(&s.x, &s.phase(), at("the frequency")?, true).unwrap_or(f64::NAN)),
         "cross" => { let level = need(p, "level", "the level it crosses")?;
             let dir = match p["dir"].as_str().unwrap_or("any") { "rise" | "rising" | "up" => Dir::Rise, "fall" | "falling" | "down" => Dir::Fall, _ => Dir::Any };
-            let y = if ac { s.db() } else { s.y.clone() }; let all = crossings(&s.x, &y, level, dir, s.log);
+            let db;
+            let y: &[f64] = if ac { db = s.db(); &db } else { &s.y };
+            let all = crossings(&s.x, y, level, dir, s.log);
             match p["n"].as_u64() { Some(k) => all.get((k.max(1) - 1) as usize).map(|v| json!(v)).ok_or(format!("it crosses {level:e} {} time{} in the data, not {k}", all.len(), if all.len() == 1 { "" } else { "s" })),
                 None => Ok(json!(all.iter().take(20).collect::<Vec<_>>())) } }
         "min" => n(s.min()), "max" => n(s.max()), "mean" => n(s.mean()), "final" => n(s.settled()), "rms" => n(s.rms()),
@@ -239,7 +243,21 @@ pub fn measure(name: &str, p: &Value, sig: &Sig) -> Result<Value, String> {
                 Some(i) => { let (a, b) = ((s.y[i] - yf).abs() - tol, (s.y[i + 1] - yf).abs() - tol); n(interp_x(s.x[i], s.x[i + 1], a / (a - b), s.log) - t0) } } }
         "frequency" | "period" | "duty" => { let (t, level) = periods(s, p)?; let (first, last, k) = (t[0], t[t.len() - 1], (t.len() - 1) as f64);
             match name { "frequency" => n(k / (last - first)), "period" => n((last - first) / k),
-                _ => { let falls = crossings(&s.x, &s.y, level, Dir::Fall, s.log); let high: f64 = t.windows(2).map(|w| falls.iter().find(|f| **f > w[0] && **f <= w[1]).map_or(w[1] - w[0], |f| f - w[0])).sum(); n(high / (last - first) * 100.0) } } }
+                _ => {
+                    let falls = crossings(&s.x, &s.y, level, Dir::Fall, s.log);
+                    let high: f64 = if s.rising() {
+                        let mut fi = 0usize;
+                        let mut sum = 0.0;
+                        for w in t.windows(2) {
+                            while fi < falls.len() && falls[fi] <= w[0] { fi += 1; }
+                            if fi < falls.len() && falls[fi] <= w[1] { sum += falls[fi] - w[0]; } else { sum += w[1] - w[0]; }
+                        }
+                        sum
+                    } else {
+                        t.windows(2).map(|w| falls.iter().find(|f| **f > w[0] && **f <= w[1]).map_or(w[1] - w[0], |f| f - w[0])).sum()
+                    };
+                    n(high / (last - first) * 100.0)
+                } } }
         "dc_gain" => { let g = s.db()[0]; n(if p["linear"] == true { 10f64.powf(g / 20.0) } else { g }) }
         "corner" | "f3db" => { let b = band(s, p)?; match (b.low, b.high) { (Some(l), Some(h)) => Ok(json!({"low": l, "high": h})), (l, h) => n(l.or(h).unwrap_or(f64::NAN)) } }
         "bandwidth" | "center" | "q" => { let b = band(s, p)?;

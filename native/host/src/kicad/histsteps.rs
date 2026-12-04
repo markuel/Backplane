@@ -172,10 +172,15 @@ pub fn bar_on(windows: bool, es: &[Src], kind: u8, file: &str, when: &dyn Fn(u64
 pub fn bar_of(all: Vec<Step>, es: &[Src], kind: u8, file: &str, when: &dyn Fn(u64) -> String) -> Value { bar_of_on(cfg!(windows), all, es, kind, file, when) }
 pub fn bar_of_on(windows: bool, all: Vec<Step>, es: &[Src], kind: u8, file: &str, when: &dyn Fn(u64) -> String) -> Value {
     let by: HashMap<&str, &Src> = es.iter().map(|e| (e.id.as_str(), e)).collect();
+    let step_base: HashMap<&str, bool> = all.iter().map(|s| (s.id.as_str(), s.base)).collect();
     // the thread's row a step points at: a message is its own row; a tool call or a step sits in a run the thread folds, "fold:<its first>"
     let mut fold: HashMap<&str, String> = HashMap::new(); let mut first: Option<&str> = None;
     for e in es {
-        let base = step_of_on(windows, e).is_some_and(|s| s.base);
+        let base = if !e.msg && e.role == "step" {
+            step_base.get(e.id.as_str()).copied().unwrap_or_else(|| step_of_on(windows, e).is_some_and(|s| s.base))
+        } else {
+            false
+        };
         if !e.msg && (e.role == "tool" || e.role == "step" || (e.role == "info" && e.kind == "steer")) && !base { let f = *first.get_or_insert(e.id.as_str()); fold.insert(e.id.as_str(), format!("fold:{f}")); }
         else if !base { first = None }
     }
@@ -307,11 +312,23 @@ async fn steps_now(hub: &Arc<Hub>, thread: &str, kind: &str, file: &str, until: 
     let zone = hub.setting("tz.machine").await.unwrap_or_default(); let now = crate::agents::now_s();
     // where each step's commit is now (git, off the async workers' hot path: one rev-list a folder)
     let steps: Vec<Step> = es.iter().filter_map(step_of).collect();
+    let mut aside_cache: HashMap<String, Vec<String>> = HashMap::new();
     let mut dirs: std::collections::BTreeMap<String, Vec<String>> = Default::default();
-    for s in &steps { for d in std::iter::once(s.g.clone()).chain(moved_aside(&s.g)) { let v = dirs.entry(d).or_default(); v.push(s.c.clone()); if !s.p.is_empty() { v.push(s.p.clone()) } } }
+    for s in &steps {
+        let siblings = aside_cache.entry(s.g.clone()).or_insert_with(|| moved_aside(&s.g));
+        for d in std::iter::once(s.g.as_str()).chain(siblings.iter().map(String::as_str)) {
+            let v = dirs.entry(d.to_string()).or_default();
+            v.push(s.c.clone());
+            if !s.p.is_empty() { v.push(s.p.clone()) }
+        }
+    }
     let mut known: HashMap<String, std::collections::HashSet<String>> = HashMap::new();
     for (d, mut cs) in dirs { cs.sort(); cs.dedup(); if let Some(h) = have(&d, &cs, until).await { known.insert(d, h); } }
-    let steps = place(steps, &mut |d, want| known.get(d).map(|h| want.iter().filter(|c| h.contains(*c)).cloned().collect()).unwrap_or_default(), &moved_aside);
+    let steps = place(
+        steps,
+        &mut |d, want| known.get(d).map(|h| want.iter().filter(|c| h.contains(*c)).cloned().collect()).unwrap_or_default(),
+        &|g| aside_cache.get(g).cloned().unwrap_or_default(),
+    );
     let mut v = bar_of(steps, &es, k, &file, &|t| crate::agents::rules::when(&zone, t, now));
     for (key, val) in [("thread", thread.to_string()), ("git", gd), ("top", top), ("pcb", f.pcb), ("sch", f.sch), ("kind", if k == 1 { "schematic".into() } else { "board".into() }), ("file", file)] { v[key] = json!(val); }
     v

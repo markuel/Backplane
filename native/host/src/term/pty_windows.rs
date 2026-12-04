@@ -54,10 +54,17 @@ impl Pty {
         if !cwd.is_empty() { c.current_dir(cwd); }
         // the command line, environment and folder the gate made, handed to CreateProcessW
         let mut line = vec![]; quote(c.get_program(), &mut line); for a in c.get_args() { line.push(b' ' as u16); quote(a, &mut line); } line.push(0);
-        let mut env: Vec<(std::ffi::OsString, std::ffi::OsString)> = std::env::vars_os().collect();
-        for (k, v) in c.get_envs() { let up = k.to_string_lossy().to_uppercase(); env.retain(|(e, _)| e.to_string_lossy().to_uppercase() != up); if let Some(v) = v { env.push((k.to_os_string(), v.to_os_string())); } }
-        env.sort_by_key(|(k, _)| k.to_string_lossy().to_uppercase());
-        let mut block: Vec<u16> = vec![]; for (k, v) in &env { block.extend(k.encode_wide()); block.push(b'=' as u16); block.extend(v.encode_wide()); block.push(0); } block.push(0);
+        let mut env_map: std::collections::HashMap<String, (std::ffi::OsString, std::ffi::OsString)> = std::env::vars_os()
+            .map(|(k, v)| (k.to_string_lossy().to_uppercase(), (k, v)))
+            .collect();
+        for (k, v) in c.get_envs() {
+            let up = k.to_string_lossy().to_uppercase();
+            if let Some(v) = v { env_map.insert(up, (k.to_os_string(), v.to_os_string())); }
+            else { env_map.remove(&up); }
+        }
+        let mut env: Vec<(String, std::ffi::OsString, std::ffi::OsString)> = env_map.into_iter().map(|(up, (k, v))| (up, k, v)).collect();
+        env.sort_by(|a, b| a.0.cmp(&b.0));
+        let mut block: Vec<u16> = vec![]; for (_, k, v) in &env { block.extend(k.encode_wide()); block.push(b'=' as u16); block.extend(v.encode_wide()); block.push(0); } block.push(0);
         let dir = c.get_current_dir().map(|d| wide(d.as_os_str()));
         unsafe {
             let (mut in_r, mut in_w, mut out_r, mut out_w): (HANDLE, HANDLE, HANDLE, HANDLE) = (std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut());

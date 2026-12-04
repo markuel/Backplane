@@ -36,11 +36,11 @@ fn text_records(b: &[u8]) -> Vec<Props> {
     sch_records(b).into_iter().skip(1).map(|r| match r { SchRec::Text(p) => p, SchRec::Bin(_) => Props::default() }).collect()
 }
 fn load(bytes: &[u8]) -> Option<Recs> {
-    let mut d = Doc::open(bytes.to_vec())?;
+    let mut d = Doc::open_slice(bytes)?;
     let fh = d.stream("FileHeader")?;
-    let head = sch_records(&fh);
-    match head.first() { Some(SchRec::Text(p)) if p.get("HEADER").contains("Schematic") => {} _ => return None }
-    let mut main = text_records(&fh);
+    let mut head = sch_records(&fh).into_iter();
+    match head.next() { Some(SchRec::Text(p)) if p.get("HEADER").contains("Schematic") => {} _ => return None }
+    let mut main: Vec<Props> = head.map(|r| match r { SchRec::Text(p) => p, SchRec::Bin(_) => Props::default() }).collect();
     let mut more = d.stream("Additional").map(|b| text_records(&b)).unwrap_or_default();
     // the 8-bit strings in the sheet's code page (GBK from a Chinese Windows), decided over both streams
     let cp = super::code_page(main.iter().chain(more.iter()));

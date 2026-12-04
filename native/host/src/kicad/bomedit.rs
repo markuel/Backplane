@@ -197,23 +197,26 @@ pub fn root_uuid(text: &str) -> Option<String> {
 /// What an edit does: per sheet document, the symbols to update (each symbol once: a sheet used several times has one symbol and several
 /// instances, and KiCad keeps its fields per symbol, its Reference per instance); the field's value before; the references found; the
 /// other instances' references that take the same value (`shared`).
-pub struct Plan { pub todo: Vec<(Value, Vec<Value>)>, pub was: String, pub found: Vec<String>, pub shared: Vec<String> }
+pub struct Plan { pub todo: Vec<(Value, Vec<Value>)>, pub touched: Vec<Value>, pub was: String, pub found: Vec<String>, pub shared: Vec<String> }
 pub fn plan_sheets(sheets: &[(Value, Vec<Value>)], refs: &[String], field: &str, value: &str) -> Plan {
     use std::collections::{BTreeSet, HashMap};
     let id = |it: &Value| it["id"]["value"].as_str().unwrap_or("").to_string();
     let mut refs_of: HashMap<String, BTreeSet<String>> = HashMap::new();
     for (_, items) in sheets { for it in items { refs_of.entry(id(it)).or_default().insert(reference(it).to_string()); } }
-    let (mut todo, mut done, mut found, mut shared, mut was) = (vec![], BTreeSet::new(), BTreeSet::new(), BTreeSet::new(), String::new());
+    let (mut todo, mut touched, mut done, mut found, mut shared, mut was) = (vec![], vec![], BTreeSet::new(), BTreeSet::new(), BTreeSet::new(), String::new());
     for (doc, items) in sheets {
         let mut mine = vec![];
+        let mut hit_sheet = false;
         for it in items.iter().filter(|it| refs.iter().any(|r| r == reference(it))) {
+            hit_sheet = true;
             found.insert(reference(it).to_string());
             for r in refs_of.get(&id(it)).into_iter().flatten() { if !refs.contains(r) { shared.insert(r.clone()); } }
             if current(it, field) != value && done.insert(id(it)) { if was.is_empty() { was = current(it, field); } mine.push(set_field(it.clone(), field, value)); }
         }
+        if hit_sheet { touched.push(doc.clone()); }
         if !mine.is_empty() { todo.push((doc.clone(), mine)); }
     }
-    Plan { todo, was, found: found.into_iter().collect(), shared: shared.into_iter().collect() }
+    Plan { todo, touched, was, found: found.into_iter().collect(), shared: shared.into_iter().collect() }
 }
 /// Every sheet instance's symbols, read through `call`.
 async fn read_sheets<F, Fut>(call: &F, root: &Value, root_file: Option<&str>) -> Result<Vec<(Value, Vec<Value>)>, String>
@@ -233,9 +236,19 @@ where F: Fn(&'static str, Value) -> Fut, Fut: std::future::Future<Output = Value
     Ok(p)
 }
 /// After the edit, in KiCad: every reference's field reads `value`, else which do not (the edit is never said made when it is not).
-async fn read_back<F, Fut>(call: &F, root: &Value, root_file: Option<&str>, refs: &[String], field: &str, value: &str) -> Result<(), String>
+/// Fetches `KOT_SCH_SYMBOL` only for `touched` sheet documents when non-empty.
+async fn read_back<F, Fut>(call: &F, root: &Value, root_file: Option<&str>, touched: &[Value], refs: &[String], field: &str, value: &str) -> Result<(), String>
 where F: Fn(&'static str, Value) -> Fut, Fut: std::future::Future<Output = Value> {
-    let sheets = read_sheets(call, root, root_file).await?;
+    let sheets = if touched.is_empty() {
+        read_sheets(call, root, root_file).await?
+    } else {
+        let mut out = Vec::with_capacity(touched.len());
+        for d in touched {
+            let got = call("kiapi.common.commands.GetItems", json!({"header": {"document": d}, "types": ["KOT_SCH_SYMBOL"]})).await;
+            out.push((d.clone(), ok_of(&got)?["items"].as_array().cloned().unwrap_or_default()));
+        }
+        out
+    };
     let wrong: Vec<String> = refs.iter().filter(|r| !sheets.iter().any(|(_, items)| items.iter().any(|it| reference(it) == r.as_str() && current(it, field) == value))).cloned().collect();
     if wrong.is_empty() { Ok(()) } else { Err(format!("KiCad did not take the change for {}", wrong.join(", "))) }
 }
@@ -244,6 +257,28 @@ where F: Fn(&'static str, Value) -> Fut, Fut: std::future::Future<Output = Value
 pub fn file_shows(texts: &[String], reference: &str, field: &str, value: &str) -> bool {
     let esc = value.replace('\\', "\\\\").replace('"', "\\\"");
     texts.iter().any(|t| symbol_blocks(t).into_iter().any(|b| b.contains(&format!("(reference \"{reference}\")")) && block_has(b, field, &esc, value)))
+}
+/// Batch verification of `refs` across `texts` in `O(F + R)`: parses `symbol_blocks` once per sheet and indexes references into a `HashMap`.
+pub fn file_shows_all(texts: &[String], refs: &[String], field: &str, value: &str) -> bool {
+    use std::collections::{HashMap, HashSet};
+    if refs.is_empty() { return true }
+    let esc = value.replace('\\', "\\\\").replace('"', "\\\"");
+    let want: HashSet<&str> = refs.iter().map(String::as_str).collect();
+    let mut by_ref: HashMap<&str, Vec<&str>> = HashMap::new();
+    for t in texts {
+        for b in symbol_blocks(t) {
+            for (i, _) in b.match_indices("(reference \"") {
+                let rest = &b[i + 12..];
+                if let Some(e) = rest.find('"') {
+                    let r = &rest[..e];
+                    if want.contains(r) {
+                        by_ref.entry(r).or_default().push(b);
+                    }
+                }
+            }
+        }
+    }
+    want.iter().all(|r| by_ref.get(r).is_some_and(|bs| bs.iter().any(|b| block_has(b, field, &esc, value))))
 }
 fn block_has(b: &str, field: &str, esc: &str, value: &str) -> bool {
     match field {
@@ -334,7 +369,7 @@ pub async fn edit(hub: &Arc<Hub>, pro: &str, sch: &str, p: &Value) -> Result<Val
         if todo > 0 {
             for (d, items) in &plan.todo { deferred += deferred_of(&embed::commit_as(&gui, &who, d, items.clone(), &message(&field, &refs, &value)).await?); }
             // KiCad's word for it: every reference reads the value now (a deferred edit is applied when the person finishes there)
-            if deferred == 0 { read_back(&call, &doc, Some(&root_file), &refs, &field, &value).await?; }
+            if deferred == 0 { read_back(&call, &doc, Some(&root_file), &plan.touched, &refs, &field, &value).await?; }
             // a KiCad the person has not on screen (pre-warmed, or its view closed): nobody would save the change there, and it would go with
             // that KiCad; it is saved at once, as the headless path does
             // (co-editing runtimes only: there a save of the person's own unsaved edits too is by design; before, it is never done for them)
@@ -346,7 +381,7 @@ pub async fn edit(hub: &Arc<Hub>, pro: &str, sch: &str, p: &Value) -> Result<Val
                 if !saved { upgrade = None; }
                 // saved only when the saved files show it
                 if saved { let (t, r, f, v) = (sheet_texts(&sch), refs.clone(), field.clone(), value.clone());
-                    let ok = tokio::task::spawn_blocking(move || r.iter().all(|x| file_shows(&t, x, &f, &v))).await.unwrap_or(false);
+                    let ok = tokio::task::spawn_blocking(move || file_shows_all(&t, &r, &f, &v)).await.unwrap_or(false);
                     if !ok { return Err(format!("KiCad saved the schematic, but the saved file does not show {} = {value} for {}: not kept", field, refs.join(", "))) } }
             }
             if !saved { embed::unsaved_update(pro, |u| u.touched()); }
@@ -383,10 +418,10 @@ pub async fn edit(hub: &Arc<Hub>, pro: &str, sch: &str, p: &Value) -> Result<Val
         let plan = prepare(&call, &doc, Some(&doc_path), &refs, &field, &value).await?;
         let n = commit(&call, &plan.todo, &field, &refs, &value).await?;
         if n > 0 {
-            read_back(&call, &doc, Some(&doc_path), &refs, &field, &value).await?;
+            read_back(&call, &doc, Some(&doc_path), &plan.touched, &refs, &field, &value).await?;
             ok_of(&call("kiapi.common.commands.SaveDocument", json!({"document": doc})).await).map_err(|e| format!("SaveDocument: {e}"))?;
             let (t, r, f, v) = (sheet_texts(&doc_path), refs.clone(), field.clone(), value.clone());
-            if !tokio::task::spawn_blocking(move || r.iter().all(|x| file_shows(&t, x, &f, &v))).await.unwrap_or(false) {
+            if !tokio::task::spawn_blocking(move || file_shows_all(&t, &r, &f, &v)).await.unwrap_or(false) {
                 return Err(format!("the schematic was saved, but the saved file does not show {field} = {value} for {}: not kept", refs.join(", ")))
             }
         }

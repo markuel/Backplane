@@ -24,7 +24,7 @@ use base64::Engine;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
-    collections::{BTreeMap, BTreeSet, HashSet},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     path::{Path, PathBuf},
     sync::{Arc, Mutex, OnceLock},
     time::Duration,
@@ -100,17 +100,37 @@ pub fn is_syncable(rel: &str) -> bool {
     farwatch::follows("solidcraft", rel)
 }
 
-fn sha256_file(path: &Path) -> Option<String> {
-    let bytes = std::fs::read(path).ok()?;
-    Some(farblob::sha256_hex(&bytes))
+type StatHashCache = HashMap<String, (u64, u128, String)>;
+
+fn sha256_file_stream(path: &Path) -> std::io::Result<(String, u64)> {
+    use sha2::{Digest, Sha256};
+    use std::io::{BufReader, Read};
+    let f = std::fs::File::open(path)?;
+    let mut reader = BufReader::with_capacity(64 * 1024, f);
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    let mut total = 0u64;
+    loop {
+        let n = reader.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+        total += n as u64;
+    }
+    Ok((hex::encode(hasher.finalize()), total))
 }
 
-/// Walk `root` and build a deterministic manifest of all syncable SolidCraft design & sidecar files.
-pub fn build_manifest(root: &Path) -> Vec<ManifestEntry> {
+fn sha256_file(path: &Path) -> Option<String> {
+    sha256_file_stream(path).ok().map(|(sha, _)| sha)
+}
+
+fn build_manifest_with_cache(root: &Path, mut cache: Option<&mut StatHashCache>) -> Vec<ManifestEntry> {
     let mut out = Vec::new();
     let Ok(canon_root) = crate::plat::fs::canonicalize(root) else {
         return out;
     };
+    let mut seen: Option<HashSet<String>> = cache.as_ref().map(|_| HashSet::new());
     let mut stack = vec![(canon_root, String::new())];
     while let Some((dir, prefix)) = stack.pop() {
         let Ok(rd) = std::fs::read_dir(&dir) else { continue };
@@ -141,24 +161,57 @@ pub fn build_manifest(root: &Path) -> Vec<ManifestEntry> {
                     stack.push((path, rel));
                 }
             } else if meta.is_file() && meta.len() <= MAX_CAD_FILE && is_syncable(&rel) {
-                if let Ok(bytes) = std::fs::read(&path) {
-                    let mtime = meta
-                        .modified()
-                        .ok()
-                        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                        .map_or(0, |d| d.as_secs());
+                let dur = meta
+                    .modified()
+                    .ok()
+                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok());
+                let mtime = dur.map_or(0, |d| d.as_secs());
+                let mtime_nanos = dur.map_or(0, |d| d.as_nanos());
+                let len = meta.len();
+                if let Some(s) = seen.as_mut() {
+                    s.insert(rel.clone());
+                }
+                if let Some(cached_sha) = cache
+                    .as_deref()
+                    .filter(|_| mtime_nanos != 0)
+                    .and_then(|c| c.get(&rel))
+                    .filter(|(c_len, c_ns, _)| *c_len == len && *c_ns == mtime_nanos)
+                    .map(|(_, _, sha)| sha.clone())
+                {
                     out.push(ManifestEntry {
                         rel,
-                        sha256: farblob::sha256_hex(&bytes),
-                        bytes: bytes.len() as u64,
+                        sha256: cached_sha,
+                        bytes: len,
+                        mtime,
+                    });
+                } else if let Ok((sha256, bytes)) = sha256_file_stream(&path) {
+                    if let Some(c) = cache.as_deref_mut() {
+                        if mtime_nanos != 0 && bytes == len {
+                            c.insert(rel.clone(), (bytes, mtime_nanos, sha256.clone()));
+                        } else {
+                            c.remove(&rel);
+                        }
+                    }
+                    out.push(ManifestEntry {
+                        rel,
+                        sha256,
+                        bytes,
                         mtime,
                     });
                 }
             }
         }
     }
+    if let (Some(c), Some(s)) = (cache, seen) {
+        c.retain(|k, _| s.contains(k));
+    }
     out.sort_by(|a, b| a.rel.cmp(&b.rel));
     out
+}
+
+/// Walk `root` and build a deterministic manifest of all syncable SolidCraft design & sidecar files.
+pub fn build_manifest(root: &Path) -> Vec<ManifestEntry> {
+    build_manifest_with_cache(root, None)
 }
 
 async fn resolve_project_root(hub: &Arc<Hub>, project_id: &str) -> Option<PathBuf> {
@@ -468,7 +521,10 @@ pub async fn sync_pull_with_unsaved(
 
     let _fg = syncsafe::folder_guard(&dir).await;
     let mut meta = load_meta(&dir, link, project_id);
-    let local_entries = build_manifest(&dir);
+    let dir_c = dir.clone();
+    let local_entries = tokio::task::spawn_blocking(move || build_manifest(&dir_c))
+        .await
+        .map_err(|e| e.to_string())?;
 
     let remote_map: BTreeMap<String, ManifestEntry> =
         remote_entries.into_iter().map(|e| (e.rel.clone(), e)).collect();
@@ -600,7 +656,10 @@ pub async fn sync_push(
     }
     let _fg = syncsafe::folder_guard(&dir).await;
     let mut meta = load_meta(&dir, link, project_id);
-    let current = build_manifest(&dir);
+    let dir_c = dir.clone();
+    let current = tokio::task::spawn_blocking(move || build_manifest(&dir_c))
+        .await
+        .map_err(|e| e.to_string())?;
     let mut changed = Vec::new();
     for entry in current {
         let base = meta.bases.get(&entry.rel).cloned().unwrap_or_default();
@@ -710,6 +769,7 @@ pub fn start_mirror(hub: Arc<Hub>, link: String, project_id: String, mirror_root
     tokio::spawn(async move {
         let dir = PathBuf::from(&mirror_root);
         let mut settle = syncsafe::Settle::default();
+        let mut hash_cache = StatHashCache::new();
 
         let mut remote_sig = String::new();
         let mut seen_alive = false;
@@ -747,7 +807,15 @@ pub fn start_mirror(hub: Arc<Hub>, link: String, project_id: String, mirror_root
                     if !dir.is_dir() {
                         break;
                     }
-                    let entries = build_manifest(&dir);
+                    let dir_c = dir.clone();
+                    let mut cache_c = std::mem::take(&mut hash_cache);
+                    let (entries, returned_cache) = tokio::task::spawn_blocking(move || {
+                        let entries = build_manifest_with_cache(&dir_c, Some(&mut cache_c));
+                        (entries, cache_c)
+                    })
+                    .await
+                    .unwrap_or_default();
+                    hash_cache = returned_cache;
                     let sig = manifest_sig(&entries);
                     if settle.observe(sig) {
                         let meta = load_meta(&dir, &link, &project_id);
@@ -794,6 +862,7 @@ pub fn start_mirror(hub: Arc<Hub>, link: String, project_id: String, mirror_root
                             let unsaved = super::embed::unsaved_docs(&mirror_root).await;
                             match sync_pull_with_unsaved(&hub, &link, &project_id, PullMode::Merge, &unsaved).await {
                                 Ok(res) => {
+                                    hash_cache.clear();
                                     remote_sig = next_sig;
 
                                     let conflicts = res["conflicts"].as_array().map_or(0, Vec::len);

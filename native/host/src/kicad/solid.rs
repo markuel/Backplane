@@ -42,26 +42,54 @@ fn snap(v: f32, o: f32, s: f32) -> f32 { o + (((v - o) / s).floor() + 0.5) * s }
 /// corners land in one cell is dropped. y, the model's up, keeps its value, so a board's thin layers stay apart. A thousandth moved a
 /// 60 mm part's corners by up to 30 um: its small holes and fillets came out dented and shaded in blocks.
 pub fn thin(ts: Vec<Tri3>) -> Vec<Tri3> { thin_by(ts, 4000.0) }
-/// A STEP's triangles within `most`: as they are when they fit (thinning snaps corners to a grid, which made a small hole in a 2 m
-/// assembly a jagged 16-gon), else thinned on the finest grid that fits.
-pub fn fit(ts: Vec<Tri3>, most: usize) -> Vec<Tri3> {
-    if ts.len() <= most { return ts }
-    let mut last = vec![];
-    for cells in [64000.0, 16000.0, 4000.0, 1000.0, 250.0] { last = thin_by(ts.clone(), cells); if last.len() <= most { break } }
-    last
-}
-/// `thin` on a grid of `cells` a side of the model's size (fewer cells: fewer triangles, coarser).
-pub fn thin_by(ts: Vec<Tri3>, cells: f32) -> Vec<Tri3> {
+fn bbox(ts: &[Tri3]) -> ([f32; 3], f32) {
     let big = 1000000000.0f32;
     let (mut lo, mut hi) = ([big; 3], [-big; 3]);
-    for t in &ts { for v in [t.a, t.b, t.c] { for k in 0..3 { lo[k] = fl::min(lo[k], v[k]); hi[k] = fl::max(hi[k], v[k]) } } }
+    for t in ts { for v in [t.a, t.b, t.c] { for k in 0..3 { lo[k] = fl::min(lo[k], v[k]); hi[k] = fl::max(hi[k], v[k]) } } }
     let d = |k: usize| fl::max(hi[k] - lo[k], 0.0);
     let (dx, dy, dz) = (d(0), d(1), d(2));
-    let s = (dx * dx + (dy * dy + dz * dz)).sqrt() / cells;
+    (lo, (dx * dx + (dy * dy + dz * dz)).sqrt())
+}
+fn count_thinned(ts: &[Tri3], lo: [f32; 3], diag: f32, cells: f32, limit: usize) -> usize {
+    let s = diag / cells;
+    if !(s > 0.0) { return ts.len() }
+    let same = |p: [f32; 3], q: [f32; 3]| (0..3).all(|k| cell_of(p[k], lo[k], s) == cell_of(q[k], lo[k], s));
+    let mut kept = 0usize;
+    for t in ts {
+        if !(same(t.a, t.b) || same(t.b, t.c) || same(t.a, t.c)) {
+            kept += 1;
+            if kept > limit { return kept }
+        }
+    }
+    kept
+}
+fn thin_with_bbox(ts: Vec<Tri3>, lo: [f32; 3], diag: f32, cells: f32) -> Vec<Tri3> {
+    let s = diag / cells;
     if !(s > 0.0) { return ts }
     let same = |p: [f32; 3], q: [f32; 3]| (0..3).all(|k| cell_of(p[k], lo[k], s) == cell_of(q[k], lo[k], s));
     let moved = |v: [f32; 3]| [snap(v[0], lo[0], s), v[1], snap(v[2], lo[2], s)];
     ts.into_iter().filter(|t| !(same(t.a, t.b) || same(t.b, t.c) || same(t.a, t.c))).map(|t| Tri3 { a: moved(t.a), b: moved(t.b), c: moved(t.c), color: t.color }).collect()
+}
+/// A STEP's triangles within `most`: as they are when they fit (thinning snaps corners to a grid, which made a small hole in a 2 m
+/// assembly a jagged 16-gon), else thinned on the finest grid that fits (0 clones: bbox once, read-only count pass, materialize once).
+pub fn fit(ts: Vec<Tri3>, most: usize) -> Vec<Tri3> {
+    if ts.len() <= most { return ts }
+    let (lo, diag) = bbox(&ts);
+    if !(diag > 0.0) { return ts }
+    const LEVELS: [f32; 5] = [64000.0, 16000.0, 4000.0, 1000.0, 250.0];
+    let mut chosen = LEVELS[LEVELS.len() - 1];
+    for &cells in &LEVELS[..LEVELS.len() - 1] {
+        if count_thinned(&ts, lo, diag, cells, most) <= most {
+            chosen = cells;
+            break;
+        }
+    }
+    thin_with_bbox(ts, lo, diag, chosen)
+}
+/// `thin` on a grid of `cells` a side of the model's size (fewer cells: fewer triangles, coarser).
+pub fn thin_by(ts: Vec<Tri3>, cells: f32) -> Vec<Tri3> {
+    let (lo, diag) = bbox(&ts);
+    thin_with_bbox(ts, lo, diag, cells)
 }
 
 fn zig(d: u32) -> u32 { (d << 1) ^ 0u32.wrapping_sub(d >> 31) }

@@ -59,8 +59,8 @@ fn show(x: f64) -> String { let s = format!("{:.4}", x); s.trim_end_matches('0')
 pub struct Src(pub HashMap<String, Vec<u8>>, pub std::sync::OnceLock<super::Cp>);
 const STORES: [&str; 15] = ["Rules6", "Board6", "Nets6", "Components6", "Polygons6", "Tracks6", "Arcs6", "Vias6", "Pads6", "Fills6", "Texts6", "Regions6", "ShapeBasedRegions6", "WideStrings6", "ComponentBodies6"];
 impl Src {
-    pub fn of(bytes: &[u8]) -> Option<Src> { Src::of_doc(&mut Doc::open(bytes.to_vec())?) }
-    pub fn of_doc(d: &mut Doc) -> Option<Src> {
+    pub fn of(bytes: &[u8]) -> Option<Src> { Src::of_doc(&mut Doc::open_slice(bytes)?) }
+    pub fn of_doc<R: std::io::Read + std::io::Seek>(d: &mut Doc<R>) -> Option<Src> {
         let mut m = HashMap::new();
         for s in STORES { if let Some(b) = d.stream(&format!("{s}/Data")) { m.insert(s.to_string(), b); } }
         if !m.contains_key("Board6") { return None }
@@ -338,15 +338,24 @@ fn shape_word(s: Shape, w: f64, h: f64) -> &'static str {
 
 pub(super) struct CompRec { pub refdes: String, pub footprint: String, pub value: String, pub x: f64, pub y: f64, pub rot: f64, pub bottom: bool, pub nameon: bool, pub commenton: bool, pub ctx: String }
 
-pub(super) struct Ctx<'a> { src: &'a Src, pub layers: Layers, nets: Vec<String>, pub comps: Vec<CompRec>, wide: HashMap<u32, String>, outline: Vec<(f64, f64)>, used: BTreeSet<u32>, poured: BTreeSet<u16> }
+pub(super) struct Ctx<'a> { src: &'a Src, pub layers: Layers, nets: Vec<String>, pub comps: Vec<CompRec>, wide: HashMap<u32, String>, texts: Vec<Text>, outline: Vec<(f64, f64)>, used: BTreeSet<u32>, poured: BTreeSet<u16> }
 impl<'a> Ctx<'a> {
     fn new(src: &'a Src) -> Ctx<'a> {
-        let board = src.text("Board6").into_iter().next().unwrap_or_default();
+        let (mut board_rs, mut net_rs, mut comp_rs) = (
+            pcb_text_records(src.get("Board6")),
+            pcb_text_records(src.get("Nets6")),
+            pcb_text_records(src.get("Components6")),
+        );
+        let cp = *src.1.get_or_init(|| super::code_page(board_rs.iter().chain(net_rs.iter()).chain(comp_rs.iter())));
+        super::recode(&mut board_rs, cp);
+        super::recode(&mut net_rs, cp);
+        super::recode(&mut comp_rs, cp);
+        let board = board_rs.into_iter().next().unwrap_or_default();
         let outline = ring(&vertices(&board));
         let layers = Layers::of(&board, outline.len() >= 3);
-        let nets = src.text("Nets6").iter().map(|p| p.get("NAME").to_string()).collect();
+        let nets = net_rs.iter().map(|p| p.get("NAME").to_string()).collect();
         let wide = wide_strings(src.get("WideStrings6"));
-        let comps = src.text("Components6").iter().map(|p| {
+        let comps = comp_rs.iter().map(|p| {
             let mut r = p.get("SOURCEDESIGNATOR").to_string();
             if r.is_empty() { r = p.get("NAME").to_string() }
             let pat = p.get("PATTERN");
@@ -356,11 +365,14 @@ impl<'a> Ctx<'a> {
         }).collect();
         // polygons whose copper Regions6 holds: their track and arc pieces (an older pour's) are drawn by the regions
         let poured = records(src.get("Regions6"), 11, 1).iter().map(|(_, _, s)| { let mut r = Bin::new(s[0]); head(&mut r).polygon }).filter(|p| *p != NONE).collect();
-        let mut c = Ctx { src, layers, nets, comps, wide, outline, used: BTreeSet::new(), poured };
+        let mut c = Ctx { src, layers, nets, comps, wide, texts: Vec::new(), outline, used: BTreeSet::new(), poured };
+        // parse Texts6 once and reuse it for both component comment backfill and drawing
+        let parsed_texts = c.texts();
         // a component's value: its comment text when the record has none
-        for t in c.texts() {
+        for t in &parsed_texts {
             if let Some(ci) = t.comp { if t.is_comment && !t.text.starts_with('.') { if let Some(k) = c.comps.get_mut(ci) { if k.value.is_empty() { k.value = t.text.clone() } } } }
         }
+        c.texts = parsed_texts;
         for k in c.comps.iter_mut() { k.ctx = format!("{}{}{}", kv("ref", &k.refdes), kv("value", &k.value), kv("footprint", &k.footprint)) }
         c
     }
@@ -721,7 +733,8 @@ impl<'a> Ctx<'a> {
 }
 
 fn texts(c: &mut Ctx, out: &mut Vec<Item>) {
-    for t in c.texts() {
+    let all = std::mem::take(&mut c.texts);
+    for t in all {
         let Some(l) = c.paint(t.layer) else { continue };
         let k = t.comp.and_then(|i| c.comps.get(i));
         if let Some(k) = k { if (t.is_designator && !k.nameon) || (t.is_comment && !k.commenton) { continue } }
