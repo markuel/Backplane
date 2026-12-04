@@ -447,8 +447,8 @@ pub fn preview_page(cx: &mut Context<Backplane>, reg: &super::timeline::Reg, lig
             else { img_el(&format!("/img?path={}", super::attach::enc(&ui.pdf.png))) },
         _ if viewer["file"]["blocks"].as_array().map_or(false, |b| !b.is_empty()) => {
             // a Markdown note: the hub sent its nodes, drawn as the chat draws a reply
-            let blocks: Vec<Value> = viewer["file"]["blocks"].as_array().cloned().unwrap_or_default();
-            let parsed = super::md::parse(&blocks);
+            let blocks = viewer["file"]["blocks"].as_array().map(Vec::as_slice).unwrap_or_default();
+            let parsed = super::timeline::md_parse_cached(&format!("file:{url}"), blocks);
             let doc = super::timeline::Doc { imgs: images, target, width: (f32::from(ui.preview_scroll.bounds().size.width) - 24.).max(240.) };
             div().flex().flex_col().gap_3().p_3().text_size(crate::scale::tpx(14.))
                 .on_mouse_down(MouseButton::Left, cx.listener(|this, e, w, cx| this.doc_down(e, w, cx)))

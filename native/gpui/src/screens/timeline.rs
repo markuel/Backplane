@@ -1385,6 +1385,42 @@ impl ParseCache {
     }
 }
 
+fn hash_json_value(v: &Value, h: &mut impl std::hash::Hasher) {
+    use std::hash::Hash;
+    match v {
+        Value::Null => 0u8.hash(h),
+        Value::Bool(b) => { 1u8.hash(h); b.hash(h); }
+        Value::Number(n) => { 2u8.hash(h); n.to_string().hash(h); }
+        Value::String(s) => { 3u8.hash(h); s.hash(h); }
+        Value::Array(a) => { 4u8.hash(h); a.len().hash(h); for x in a { hash_json_value(x, h); } }
+        Value::Object(m) => { 5u8.hash(h); m.len().hash(h); for (k, x) in m { k.hash(h); hash_json_value(x, h); } }
+    }
+}
+
+/// Cached `md::parse` keyed by `(slot, structural content hash)` for file previews and review/release panes
+/// so scrolling or parent repaints skip re-parsing and syntax-highlighting unchanged Markdown documents.
+pub fn md_parse_cached(slot: &str, nodes: &[Value]) -> Rc<Vec<Block>> {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    nodes.len().hash(&mut h);
+    for n in nodes { hash_json_value(n, &mut h); }
+    let fp = h.finish();
+    thread_local! {
+        static DOC_CACHE: std::cell::RefCell<std::collections::HashMap<String, (u64, Rc<Vec<Block>>)>> =
+            std::cell::RefCell::new(std::collections::HashMap::new());
+    }
+    DOC_CACHE.with(|c| {
+        let mut map = c.borrow_mut();
+        if let Some((prev, parsed)) = map.get(slot) {
+            if *prev == fp { return parsed.clone(); }
+        }
+        let parsed = Rc::new(md::parse(nodes));
+        if map.len() >= 32 { map.clear(); }
+        map.insert(slot.to_string(), (fp, parsed.clone()));
+        parsed
+    })
+}
+
 /// Where markdown pictures get their cache + hub target.
 #[derive(Clone, Copy)]
 pub enum Media<'a> {
@@ -2065,9 +2101,9 @@ impl WorkingPulse {
     }
 }
 impl Render for WorkingPulse {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let (d, dots) = crate::part::pulse(self.started.elapsed());
-        if !self.ticking {
+        if !self.ticking && (window.is_window_active() || crate::art::rects_on()) {
             self.ticking = true;
             cx.spawn(async move |this, cx| {
                 cx.background_executor().timer(crate::part::PULSE).await;

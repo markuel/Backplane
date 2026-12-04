@@ -122,9 +122,12 @@ impl Backplane {
             if std::env::var_os("BACKPLANE_KICAD_DEBUG").is_some(){eprintln!("GPUI_LOG {}",serde_json::json!({"window_active":window.is_window_active()}));}
             if window.is_window_active(){
                 this.solidcraft_reclaim_if_popped(window,cx);
-                // resume paused cat animations and composer caret blink immediately on focus
+                // resume paused cat animations, working pulse, and composer caret blink immediately on focus
                 for ent in this.screens.top_bounces.values().chain(this.screens.crew_bounces.values()).cloned().collect::<Vec<_>>() {
                     ent.update(cx, |v, cx| if v.active { cx.notify(); });
+                }
+                if let Some(pulse) = this.screens.working_pulse.clone() {
+                    pulse.update(cx, |_, cx| cx.notify());
                 }
                 this.input.update(cx, |_, cx| cx.notify());
             }
@@ -170,13 +173,16 @@ impl Backplane {
     fn before_exit(&mut self) {crate::viewers::kicad_pane::release_all();crate::viewers::solidcraft_pane::release_all();self.screens.drafts.flush();drop(self.screens.imp.take_recording());}
     fn receive(&mut self,event:Event,cx:&mut Context<Self>) {
         let timed=perf::on().then(||(event.name(),Instant::now()));
+        self.screens.parts.clear_picture_skip();
         if let Some(s)=hub::status_for(&event){self.status=s.into();}
         match event {
             Event::NetWake=>{self.wake_at=Some(Instant::now());self.m("net",serde_json::json!({"event":"hub_reachable_again"}));},
             Event::Picture(r,timing)=>{
                 let t_apply=Instant::now();self.ui_epoch+=1;
                 if let Some(w)=self.wake_at.take(){self.reconnected=true;self.m("net",serde_json::json!({"event":"reconnected","ms":(w.elapsed().as_secs_f64()*1e6).round()/1e3}));}
-                let mut r=r;let prev=self.data["thread"].take();self.data=r["shown"].take();if self.screens.streamer.why.is_some(){self.streamer_apply(cx);}mousecfg::apply(&self.data["mouse"]);crate::viewers::kicad_pane::test_hold_key(&mut self.data);screens::picker::reconcile_fav_pending(&self.data["thread"],&mut self.screens.pick.fav_pending);self.picker_migrate_local_favs();self.picture_applied(cx);self.kicad_warm();screens::histbar::picture(self);
+                let mut r=r;let mut old_data=std::mem::replace(&mut self.data,r["shown"].take());let prev=old_data["thread"].take();if self.screens.streamer.why.is_some(){self.streamer_apply(cx);}mousecfg::apply(&self.data["mouse"]);crate::viewers::kicad_pane::test_hold_key(&mut self.data);screens::picker::reconcile_fav_pending(&self.data["thread"],&mut self.screens.pick.fav_pending);self.picker_migrate_local_favs();self.picture_applied(cx);self.kicad_warm();screens::histbar::picture(self);
+                let skip_mask=if self.screens.streamer.why.is_none() && self.first_frame {part::picture_skip_mask(&old_data,&prev,&self.data)} else {0};
+                self.screens.parts.set_picture_skip(self.ui_epoch,skip_mask);
                 self.timeline_picture(prev,&r["window"]);
                 if self.data["deleting"].is_object(){eprintln!("GPUI_LOG {{\"deleting\":{}}}",self.data["deleting"]["id"]);}let selected=string(&self.data["thread"],"id");
                 screens::accounts::thread_changed(self,&selected);if !selected.is_empty() {let selected=screens::attach::raw_id(&selected).to_string();self.picture_arrived(&selected,cx);self.selected=selected;}
