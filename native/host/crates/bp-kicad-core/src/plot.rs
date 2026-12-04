@@ -72,15 +72,37 @@ pub fn chunk_id(c: &Chunk) -> u64 {
     h
 }
 
+fn held_index(held: &[Chunk]) -> std::collections::HashMap<(u32, u32, u32, u32, u32, u32, usize), Vec<usize>> {
+    let mut map: std::collections::HashMap<(u32, u32, u32, u32, u32, u32, usize), Vec<usize>> = std::collections::HashMap::with_capacity(held.len());
+    for (k, o) in held.iter().enumerate() {
+        map.entry((o.sig, o.layer, o.color, o.alpha, o.mode, o.width, o.d.len())).or_default().push(k);
+    }
+    map
+}
+
+fn find_held(n: &Chunk, held: &[Chunk], idx: &std::collections::HashMap<(u32, u32, u32, u32, u32, u32, usize), Vec<usize>>) -> Option<usize> {
+    idx.get(&(n.sig, n.layer, n.color, n.alpha, n.mode, n.width, n.d.len()))
+        .and_then(|cands| cands.iter().copied().find(|&k| same(n, &held[k])))
+}
+
 /// Plot.delta: each new chunk as the index of the first equal chunk the phone holds, else itself.
 pub fn delta(ns: &[Chunk], held: &[Chunk]) -> Vec<Ref> {
-    ns.iter().enumerate().map(|(i, n)| match held.iter().position(|o| same(n, o)) { Some(k) => Ref::Keep(k), None => Ref::Fresh(i) }).collect()
+    if held.len() <= 8 {
+        return ns.iter().enumerate().map(|(i, n)| match held.iter().position(|o| same(n, o)) { Some(k) => Ref::Keep(k), None => Ref::Fresh(i) }).collect();
+    }
+    let idx = held_index(held);
+    ns.iter().enumerate().map(|(i, n)| match find_held(n, held, &idx) { Some(k) => Ref::Keep(k), None => Ref::Fresh(i) }).collect()
 }
 /// Content-addressed delta: uses `Keep(idx)` for current-view chunks, `KeepHash(h)` for chunks in the
 /// client's persistent `keptChunks` cache, and `Fresh(i)` only for chunks the client does not hold anywhere.
 pub fn delta_kept(ns: &[Chunk], held: &[Chunk], kept: &std::collections::HashSet<u64>) -> Vec<Ref> {
+    let idx = (held.len() > 8).then(|| held_index(held));
     ns.iter().enumerate().map(|(i, n)| {
-        if let Some(k) = held.iter().position(|o| same(n, o)) { Ref::Keep(k) }
+        let hit = match &idx {
+            Some(m) => find_held(n, held, m),
+            None => held.iter().position(|o| same(n, o)),
+        };
+        if let Some(k) = hit { Ref::Keep(k) }
         else { let id = chunk_id(n); if kept.contains(&id) { Ref::KeepHash(id) } else { Ref::Fresh(i) } }
     }).collect()
 }

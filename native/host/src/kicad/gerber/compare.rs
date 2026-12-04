@@ -125,23 +125,28 @@ impl Place {
 const NEAR: f32 = 2.0;
 const MERGED_MAX: f32 = 8.0;
 fn merge(mut v: Vec<Place>) -> Vec<Place> {
+    // Sort by x0 before each pass so the inner sweep breaks early once b[0] - NEAR > a[2].
     loop {
+        v.sort_by(|a, b| a.b[0].partial_cmp(&b.b[0]).unwrap_or(std::cmp::Ordering::Equal));
         let mut joined = false;
-        let mut i = 0;
-        while i < v.len() {
-            let mut j = i + 1;
-            while j < v.len() {
+        let mut alive = vec![true; v.len()];
+        for i in 0..v.len() {
+            if !alive[i] { continue }
+            for j in (i + 1)..v.len() {
+                if !alive[j] { continue }
                 let (a, b) = (v[i].b, v[j].b);
+                if b[0] - NEAR > a[2] { break }
                 let u = [a[0].min(b[0]), a[1].min(b[1]), a[2].max(b[2]), a[3].max(b[3])];
-                let near = a[0] - NEAR <= b[2] && b[0] - NEAR <= a[2] && a[1] - NEAR <= b[3] && b[1] - NEAR <= a[3];
+                let near = a[0] - NEAR <= b[2] && a[1] - NEAR <= b[3] && b[1] - NEAR <= a[3];
                 if near && u[2] - u[0] <= MERGED_MAX && u[3] - u[1] <= MERGED_MAX {
-                    let o = v.swap_remove(j);
-                    v[i].b = u; v[i].board |= o.board; v[i].gerbers |= o.gerbers; joined = true;
-                } else { j += 1 }
+                    alive[j] = false;
+                    v[i].b = u; v[i].board |= v[j].board; v[i].gerbers |= v[j].gerbers; joined = true;
+                }
             }
-            i += 1;
         }
         if !joined { break }
+        let mut k = 0;
+        v.retain(|_| { let keep = alive[k]; k += 1; keep });
     }
     // the largest first
     v.sort_by(|a, b| ((b.b[2] - b.b[0]) * (b.b[3] - b.b[1])).partial_cmp(&((a.b[2] - a.b[0]) * (a.b[3] - a.b[1]))).unwrap_or(std::cmp::Ordering::Equal));
@@ -165,9 +170,10 @@ fn holder<'a>(b: [f32; 4], g: &Grid, cells: &[bool], cands: &[(&'a Item, [f32; 4
     let (i0, i1) = g.span(b[0], b[2], g.w, g.x0); let (j0, j1) = g.span(b[1], b[3], g.h, g.y0);
     if i1 <= i0 || j1 <= j0 { return None }
     let mut best: Option<(&Item, usize)> = None;
+    let mut sub = Grid { x0: g.x0 + i0 as f32 * CELL, y0: g.y0 + j0 as f32 * CELL, w: i1 - i0, h: j1 - j0, bits: vec![false; (i1 - i0) * (j1 - j0)] };
     for (it, ib) in cands {
         if ib[0] > b[2] || ib[2] < b[0] || ib[1] > b[3] || ib[3] < b[1] { continue }
-        let mut sub = Grid { x0: g.x0 + i0 as f32 * CELL, y0: g.y0 + j0 as f32 * CELL, w: i1 - i0, h: j1 - j0, bits: vec![false; (i1 - i0) * (j1 - j0)] };
+        sub.bits.fill(false);
         sub.draw(&it.prim, true);
         let mut n = 0;
         for j in 0..sub.h { for i in 0..sub.w { if sub.bits[j * sub.w + i] && cells[(j + j0) * g.w + i + i0] { n += 1 } } }

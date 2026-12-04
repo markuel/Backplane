@@ -91,11 +91,27 @@ impl Bx {
 // Work over the cores
 const BLOCK: usize = 16;
 fn workers() -> usize { std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1).min(8) }
-/// f(0..n) on a few threads of their own (a panic comes back here), answers in order.
+/// Persistent 16 MB-stack Rayon pool shared across 2D plot builds so saves never spawn fresh OS threads per board.
+fn plot_pool() -> &'static rayon::ThreadPool {
+    static POOL: std::sync::OnceLock<rayon::ThreadPool> = std::sync::OnceLock::new();
+    POOL.get_or_init(|| {
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(workers())
+            .stack_size(16 << 20)
+            .thread_name(|i| format!("bp-plot-{i}"))
+            .build()
+            .expect("a plot thread pool")
+    })
+}
+/// f(0..n) on the persistent plot pool, answers in order.
 fn par_map<T: Send>(n: usize, f: &(dyn Fn(usize) -> T + Sync)) -> Vec<T> {
+    if n == 0 { return Vec::new() }
+    if n <= BLOCK { return (0..n).map(f).collect() }
     let next = AtomicUsize::new(0);
-    let parts: Vec<Vec<(usize, T)>> = std::thread::scope(|s| {
-        let hs: Vec<_> = (0..workers().min(n.max(1))).map(|_| std::thread::Builder::new().stack_size(16 << 20).spawn_scoped(s, || {
+    let n_workers = workers().min(n.max(1));
+    let parts: Vec<Vec<(usize, T)>> = plot_pool().install(|| {
+        use rayon::prelude::*;
+        (0..n_workers).into_par_iter().map(|_| {
             let mut v = vec![];
             loop {
                 let a = next.fetch_add(BLOCK, Ordering::Relaxed);
@@ -103,8 +119,7 @@ fn par_map<T: Send>(n: usize, f: &(dyn Fn(usize) -> T + Sync)) -> Vec<T> {
                 for i in a..(a + BLOCK).min(n) { v.push((i, f(i))) }
             }
             v
-        }).expect("a plot thread")).collect();
-        hs.into_iter().map(|h| h.join().unwrap_or_else(|e| std::panic::resume_unwind(e))).collect()
+        }).collect()
     });
     let mut out: Vec<Option<T>> = (0..n).map(|_| None).collect();
     for p in parts { for (i, t) in p { out[i] = Some(t) } }

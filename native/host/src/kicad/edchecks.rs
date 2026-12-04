@@ -240,9 +240,20 @@ pub fn row_of(kind: &str, marker: &Value, sheets: &HashMap<String, String>, rows
 
 /// An exclusion's reason (a marker's `comment`) on its row's detail.
 pub fn reasons(kind: &str, markers: &[Value], sheets: &HashMap<String, String>, fs: &mut [Finding]) {
-    for m in markers.iter().filter(|m| m["comment"].as_str().is_some_and(|c| !c.trim().is_empty())) {
-        let Some(id) = row_of(kind, m, sheets, fs) else { continue };
-        if let Some(f) = fs.iter_mut().find(|f| f.id == id) { let c = m["comment"].as_str().unwrap_or("").trim(); f.detail = if f.detail.is_empty() { format!("Excluded: {c}") } else { format!("{} · Excluded: {c}", f.detail) } }
+    let commented: Vec<&Value> = markers.iter().filter(|m| m["comment"].as_str().is_some_and(|c| !c.trim().is_empty())).collect();
+    if commented.is_empty() || fs.is_empty() { return }
+    let mut exact: HashMap<String, usize> = HashMap::with_capacity(fs.len());
+    for (idx, f) in fs.iter().enumerate() { exact.entry(f.id.clone()).or_insert(idx); }
+    for m in commented {
+        let rep = report(kind, std::slice::from_ref(m), &detail_of_markers(std::slice::from_ref(m)), sheets);
+        let Some(parsed) = (if kind == "drc" { fd::drc(&rep.to_string()) } else { fd::erc(&rep.to_string()) }).and_then(|v| v.into_iter().next()) else { continue };
+        let base = fd::base_id(&parsed);
+        let idx = exact.get(&base).copied().or_else(|| fs.iter().position(|r| r.id.starts_with(&base)));
+        if let Some(i) = idx {
+            let f = &mut fs[i];
+            let c = m["comment"].as_str().unwrap_or("").trim();
+            f.detail = if f.detail.is_empty() { format!("Excluded: {c}") } else { format!("{} · Excluded: {c}", f.detail) };
+        }
     }
 }
 /// SelectItems for a finding in the open editor: its exact items, the box round their places (1 mm at least each way), its sheet.
