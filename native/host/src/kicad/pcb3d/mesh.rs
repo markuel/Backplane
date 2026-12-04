@@ -195,6 +195,8 @@ fn layers_now(b: &Board) -> Vec<Layer> {
     let fin = finish_color(st.finish);
     let copper_rgba = COPPER;
     let barrel_rgba = fin.unwrap_or(copper_rgba);
+    // Precompute mask openings once per side so Copper (finish) and Mask share them without duplicating ring generation.
+    let (open_top, open_bot) = rayon::join(|| openings(b, Side::Top), || openings(b, Side::Bottom));
 
     #[derive(Clone, Copy)]
     enum K { Laminate, Holes, Copper(Side), Mask(Side), Silk(Side) }
@@ -218,19 +220,21 @@ fn layers_now(b: &Board) -> Vec<Layer> {
             }
             K::Copper(side) => {
                 let top = side == Side::Top;
-                // clipped to the board, as KiCad's 3D view and kicad-cli are: a pad off the board's edge is not drawn
-                let cu_s = geom::intersect(&geom::flat(&copper_shapes(b, side, &drill_rings)), &board_rings);
-                let op = openings(b, side);
+                // board_rings already has drill_rings subtracted, so intersecting copper_rings directly with board_rings
+                // removes drills and clips off-board pads in one boolean pass instead of two.
+                let cu_s = geom::intersect(&copper_rings(b, side), &board_rings);
+                let op = if top { &open_top } else { &open_bot };
                 let (zc, zf) = if top { (t + cu, t + cu + WIRE) } else { (-cu, -cu - WIRE) };
                 let (a, f) = rayon::join(
                     || { let mut m = M::default(); m.face(&cu_s, zc, top); m.into_layer(if top { "copper_top" } else { "copper_bottom" }, wire(copper_rgba, false)) },
-                    || fin.map(|fc| { let fs = geom::intersect(&geom::flat(&cu_s), &op); let mut m = M::default(); m.face(&fs, zf, top); m.into_layer(if top { "finish_top" } else { "finish_bottom" }, wire(fc, false)) }),
+                    || fin.map(|fc| { let fs = geom::intersect(&geom::flat(&cu_s), op); let mut m = M::default(); m.face(&fs, zf, top); m.into_layer(if top { "finish_top" } else { "finish_bottom" }, wire(fc, false)) }),
                 );
                 let mut v = vec![a]; v.extend(f); v
             }
             K::Mask(side) => {
                 let top = side == Side::Top;
-                let ms = mask_shapes(b, side, &board_rings);
+                let op = if top { &open_top } else { &open_bot };
+                let ms = geom::difference(&board_rings, op);
                 let z = if top { t + cu + 2.0 * WIRE } else { -cu - 2.0 * WIRE };
                 let mut m = M::default(); m.face(&ms, z, top);
                 let c = if top { st.mask_top } else { st.mask_bottom }.unwrap_or(KICAD_MASK);

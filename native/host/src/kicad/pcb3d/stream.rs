@@ -246,10 +246,14 @@ pub fn model_jobs(b: &Board, resolve: &dyn Fn(&str) -> Option<PathBuf>) -> Vec<(
 pub fn prewarm(bytes: &[u8], path: &str, kicad_cli: &str, tools: &[super::super::stepglb::Mesher], cache: &super::models::Cache, stop: &std::sync::atomic::AtomicBool) -> Result<(usize, usize, f64), String> {
     let t = Instant::now();
     let b = read_board(bytes, &cache.embedded_dir())?;
+    prewarm_board(&b, bytes, path, kicad_cli, tools, cache, stop, t)
+}
+/// Same as [`prewarm`], reusing an already-parsed `Board` to avoid parsing large `.kicad_pcb` files twice.
+pub fn prewarm_board(b: &Board, bytes: &[u8], path: &str, kicad_cli: &str, tools: &[super::super::stepglb::Mesher], cache: &super::models::Cache, stop: &std::sync::atomic::AtomicBool, t: Instant) -> Result<(usize, usize, f64), String> {
     let env = super::models::Env::system((!kicad_cli.is_empty()).then(|| Path::new(kicad_cli)));
     let dir = board_dir(path);
     let emb = super::models::embedded(bytes, &cache.embedded_dir());
-    let jobs = model_jobs(&b, &|raw: &str| super::models::resolve_in(raw, &dir, &env, &emb));
+    let jobs = model_jobs(b, &|raw: &str| super::models::resolve_in(raw, &dir, &env, &emb));
     let (n, fresh) = (jobs.len(), jobs.iter().filter(|(k, _)| cache.lookup(k).is_none()).count());
     if fresh > 0 { super::models::convert_with(super::models::Opts::background(), cache, jobs, tools, stop, &|_: &str, _| {}) }
     Ok((n, fresh, t.elapsed().as_secs_f64() * 1000.0))
