@@ -2,7 +2,7 @@
 //! Files (folder rows), Diff (the thread's changes) and Review (the report as Markdown, page chips) are drawn here from
 //! the hub's rows; every press is the view action the row names. The board, schematic and 3D pages draw plot chunks
 //! (screens::plot, next). Pure parsing below, tested; the element code only lays the rows out.
-use super::{md, timeline::{self, Reg}};
+use super::timeline::{self, Reg};
 use crate::{hub::Command, i18n::{t, tf, trs}, string, theme, Backplane};
 use gpui::{prelude::*, *};
 use serde_json::Value;
@@ -981,7 +981,7 @@ pub(super) fn review_body(cx: &mut Context<Backplane>, reg: &Reg, light: bool, r
     }
     if blocks.is_empty() { col = col.child(div().text_color(c("dim")).child(if review["busy"] == true { trs("Working…") } else { trs(&string(review, "note")) })); }
     else {
-        let parsed = md::parse(&blocks);
+        let parsed = timeline::md_parse_cached(&format!("review:{page}"), &blocks);
         let mut body = div().flex().flex_col().gap_3()
             .on_mouse_down(MouseButton::Left, cx.listener(|this, e, w, cx| this.doc_down(e, w, cx)))
             .on_mouse_down(MouseButton::Right, cx.listener(|this, e, w, cx| this.doc_down(e, w, cx)))
@@ -992,11 +992,12 @@ pub(super) fn review_body(cx: &mut Context<Backplane>, reg: &Reg, light: bool, r
     if review["release"].is_object() {
         col = col.child(doc_text(cx, div().text_color(c("dim"))).child(timeline::line_text(reg, light, trs(&string(&review["release"], "note")), "")));
         let nodes = review["release"]["blocks"].as_array().map(Vec::as_slice).unwrap_or_default();
+        let parsed = timeline::md_parse_cached(&format!("release:{page}"), nodes);
         let rel = div().flex().flex_col().gap_3()
             .on_mouse_down(MouseButton::Left, cx.listener(|this, e, w, cx| this.doc_down(e, w, cx)))
             .on_mouse_down(MouseButton::Right, cx.listener(|this, e, w, cx| this.doc_down(e, w, cx)))
             .on_mouse_move(cx.listener(|this, e, _, cx| this.doc_move(e, cx)))
-            .children(timeline::blocks(cx, reg, light, &md::parse(nodes), "release"));
+            .children(timeline::blocks(cx, reg, light, &parsed, "release"));
         col = col.child(rel);
     }
     div().flex().flex_col().children(bar).child(if standalone { main_body(col) } else { col }).into_any_element()

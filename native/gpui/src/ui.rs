@@ -1040,6 +1040,7 @@ impl Backplane {
 
 impl Render for Backplane {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.screens.parts.clear_picture_skip();
         crate::scale::set(self.local.text_pct); // every text size this frame draws at goes through it (scale.rs)
         self.voice_watch(window.is_window_active()); // always on: the open thread and the window's focus, to the hub when they change
         self.screens.plots[0].layers_key = crate::keys::hint(&self.local, "layers");
@@ -1693,7 +1694,7 @@ impl Render for Backplane {
                     .child(div().flex().items_center().h(crate::scale::tpx(crate::screens::siderow::FOLD_ROW)).px(px(10.)).child(crate::screens::projects::search_box(light, &self.screens.projects)))
                     // linked machines: All, this one, each other one (the hub filters the list below)
                     .children(crate::screens::machines::switch(cx, light, &self.data["machines"], &mut ctl))
-                    .child(self.screens.parts.el(Backplane::sidebar_part, StyleRefinement::default().flex_1().min_h_0(), cx))
+                    .child(self.screens.parts.el_masked(Backplane::sidebar_part, crate::part::MASK_SIDEBAR, StyleRefinement::default().flex_1().min_h_0(), cx))
                     // this app beside its hub: a newer build waiting (Restart to update), or the two versions apart (selfupdate.rs)
                     .children(crate::selfupdate::notice(cx, light))
                     .child(div().px_3().py_1().border_t_1().border_color(c("line")).text_size(crate::scale::tpx(11.)).text_color(c("dim")).child(crate::i18n::trs(&self.status)))
@@ -1797,7 +1798,7 @@ impl Render for Backplane {
                             }))
                             .child({ let (lbl, bg) = crate::screens::planmode::send_button(box_thread, crate::screens::voice::flashing(&self.screens.voice));
                                 crate::screens::bar::fit(with_rect(div().id("send"), || "send".to_string())).flex_shrink_0().px_4().py_1().bg(c(bg)).text_color(c("on-accent")).cursor_pointer().child(crate::i18n::trs(&lbl)).on_click(cx.listener(|this, _, window, cx| this.send(&Send, window, cx))) }))))
-                    .when(has_swarm && shows_bot_overlay(has_home), |d| d.child(self.screens.parts.el(Backplane::swarm_part, StyleRefinement::default().absolute().inset_0(), cx)))
+                    .when(has_swarm && shows_bot_overlay(has_home), |d| d.child(self.screens.parts.el_masked(Backplane::swarm_part, crate::part::MASK_SWARM, StyleRefinement::default().absolute().inset_0(), cx)))
                     .children(shows_bot_overlay(has_home).then(|| { let reg = self.screens.reg.clone(); crate::screens::bots::page(cx, light, &self.screens.fields, &self.data["bot"], self.screens.browser.as_ref().map(|(_, b)| b), &reg, &mut self.screens.parsed, &self.screens.images, self.screens.attacher.target.as_ref(), &self.screens.delete_ask.clone()) }).flatten())
                     .children(crate::screens::tools::questions(cx, light, &self.screens.fields, &self.data, side_shown))
                     .children(crate::screens::projects::view(cx, light, &self.screens.projects, &self.data))
@@ -1807,7 +1808,7 @@ impl Render for Backplane {
                     .children(crate::screens::images::lightbox(cx, self.screens.lightbox.as_ref(), window.scale_factor()))
                 )
                 .children(crate::perf::mark("viewer"))
-                .children(pane_up.then(|| self.screens.parts.el(Backplane::viewer_part, StyleRefinement::default().flex_1().min_h_0(), cx)).and_then(|page| crate::screens::viewer::pane(cx, light, thread, page)))
+                .children(pane_up.then(|| self.screens.parts.el_masked(Backplane::viewer_part, crate::part::MASK_VIEWER, StyleRefinement::default().flex_1().min_h_0(), cx)).and_then(|page| crate::screens::viewer::pane(cx, light, thread, page)))
                 // right rail
                 .child(div().w(px(72.)).h_full().flex_shrink_0().relative().child(art::probe("rail")).children(crate::perf::mark("rail")).border_l_1().border_color(c("rule")).flex().flex_col().pt(px(4.)).pb_2().when(kscreen, |d| d.w(px(0.)).border_l_0().py_0().overflow_hidden()).when(tools_only && !kscreen, |d| d.w(px(0.)).border_l_0().py_0())
                     .map(|d| if kscreen { d } else if tools_only { d.child(div().absolute().top(crate::scale::tpx(5.)).right(px(8.)).flex().gap_1().children(rail_tools)) }

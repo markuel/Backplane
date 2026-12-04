@@ -13,7 +13,34 @@ use std::time::Duration;
 
 pub type Draw = fn(&mut Backplane, &mut Window, &mut Context<Backplane>) -> AnyElement;
 
-pub struct Part { root: WeakEntity<Backplane>, draw: Draw }
+pub const MASK_SIDEBAR: u8 = 1 << 0;
+pub const MASK_VIEWER: u8 = 1 << 1;
+pub const MASK_SWARM: u8 = 1 << 2;
+
+/// Returns a bitmask of cached parts whose backing hub data did not change between `old_data` (with `old_thread` taken) and `new_data`.
+/// Conservative: if any non-thread top-level field or the active thread id changed, returns 0 so every part refreshes.
+pub fn picture_skip_mask(old_data: &serde_json::Value, old_thread: &serde_json::Value, new_data: &serde_json::Value) -> u8 {
+    let (Some(a), Some(b)) = (old_data.as_object(), new_data.as_object()) else { return 0 };
+    let old_id = old_thread["id"].as_str().unwrap_or("");
+    let new_id = new_data["thread"]["id"].as_str().unwrap_or("");
+    if old_id.is_empty() || old_id != new_id { return 0 }
+    if a.len() != b.len() { return 0 }
+    for (k, v) in a {
+        if k == "thread" { continue }
+        if b.get(k) != Some(v) { return 0 }
+    }
+    let mut mask = MASK_SIDEBAR;
+    let new_thread = &new_data["thread"];
+    if old_thread["viewer"] == new_thread["viewer"] && old_thread["diff"] == new_thread["diff"] {
+        mask |= MASK_VIEWER;
+    }
+    if old_thread["swarm"] == new_thread["swarm"] {
+        mask |= MASK_SWARM;
+    }
+    mask
+}
+
+pub struct Part { root: WeakEntity<Backplane>, draw: Draw, mask_bit: u8, last_skip_epoch: u64 }
 impl Render for Part {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let draw = self.draw;
@@ -23,8 +50,16 @@ impl Render for Part {
 
 /// The window's parts, made on first use, and the controls each drew (the e2e inventory; the root's own are `Backplane::controls`).
 #[derive(Default)]
-pub struct Parts { views: Vec<(Draw, Entity<Part>)>, pub side_ctl: Vec<CtlEntry>, pub rows_ctl: Vec<CtlEntry>, ticking: Vec<usize> }
+pub struct Parts { views: Vec<(Draw, Entity<Part>)>, pub side_ctl: Vec<CtlEntry>, pub rows_ctl: Vec<CtlEntry>, ticking: Vec<usize>, pic_skip_mask: u8, pic_skip_epoch: u64 }
 impl Parts {
+    pub fn set_picture_skip(&mut self, epoch: u64, mask: u8) {
+        self.pic_skip_epoch = if mask != 0 { epoch } else { 0 };
+        self.pic_skip_mask = mask;
+    }
+    pub fn clear_picture_skip(&mut self) {
+        self.pic_skip_mask = 0;
+        self.pic_skip_epoch = 0;
+    }
     /// Notify only `draw`'s cached part so region-local updates skip rebuilding the rest of the window. Returns false if `draw` has not been rendered yet.
     pub fn notify(&self, draw: Draw, cx: &mut Context<Backplane>) -> bool {
         if let Some((_, view)) = self.views.iter().find(|(d, _)| *d as usize == draw as usize) {
@@ -37,11 +72,31 @@ impl Parts {
 
     /// The part drawing `draw`, as an element whose root is laid out with `style` (the part's own root element fills it).
     pub fn el(&mut self, draw: Draw, style: StyleRefinement, cx: &mut Context<Backplane>) -> AnyElement {
+        self.el_masked(draw, 0, style, cx)
+    }
+
+    /// Like [`Self::el`], tagged with a `MASK_*` bit so unchanged parts can reuse their cached frame during streaming `Event::Picture` updates.
+    pub fn el_masked(&mut self, draw: Draw, mask_bit: u8, style: StyleRefinement, cx: &mut Context<Backplane>) -> AnyElement {
         let view = match self.views.iter().find(|(d, _)| *d as usize == draw as usize) {
             Some((_, v)) => v.clone(),
             None => {
                 let root = cx.entity();
-                let v = cx.new(|cx: &mut Context<Part>| { cx.observe(&root, |_, _, cx| cx.notify()).detach(); Part { root: root.downgrade(), draw } });
+                let v = cx.new(|cx: &mut Context<Part>| {
+                    cx.observe(&root, |this: &mut Part, root, cx| {
+                        let b = root.read(cx);
+                        let skip = this.mask_bit != 0
+                            && b.screens.parts.pic_skip_epoch != 0
+                            && b.screens.parts.pic_skip_epoch == b.ui_epoch
+                            && (b.screens.parts.pic_skip_mask & this.mask_bit) != 0
+                            && this.last_skip_epoch != b.ui_epoch;
+                        if skip {
+                            this.last_skip_epoch = b.ui_epoch;
+                        } else {
+                            cx.notify();
+                        }
+                    }).detach();
+                    Part { root: root.downgrade(), draw, mask_bit, last_skip_epoch: 0 }
+                });
                 self.views.push((draw, v.clone())); v
             }
         };
@@ -86,5 +141,21 @@ mod tests {
         let at = |ms| pulse(Duration::from_millis(ms));
         assert_eq!(at(0), (0.0, 1)); assert!((at(550).0 - 1.0).abs() < 1e-3, "full at half the breath"); assert_eq!(at(1100).0, 0.0);
         assert_eq!((at(600).1, at(1200).1, at(1799).1, at(1800).1), (2, 3, 3, 1));
+    }
+    #[test] fn picture_skip_mask_only_skips_unchanged_sections() {
+        use serde_json::json;
+        let old_thread = json!({"id":"t1","entries":["a"],"viewer":{"open":"board"},"diff":null,"swarm":null});
+        let old_data = json!({"projects":[{"id":"p1"}],"theme":"dark","thread":null});
+        let new_stream = json!({"projects":[{"id":"p1"}],"theme":"dark","thread":{"id":"t1","entries":["a","b"],"viewer":{"open":"board"},"diff":null,"swarm":null}});
+        assert_eq!(picture_skip_mask(&old_data, &old_thread, &new_stream), MASK_SIDEBAR | MASK_VIEWER | MASK_SWARM);
+
+        let new_viewer = json!({"projects":[{"id":"p1"}],"theme":"dark","thread":{"id":"t1","entries":["a"],"viewer":{"open":"3d"},"diff":null,"swarm":null}});
+        assert_eq!(picture_skip_mask(&old_data, &old_thread, &new_viewer), MASK_SIDEBAR | MASK_SWARM);
+
+        let new_side = json!({"projects":[{"id":"p1"},{"id":"p2"}],"theme":"dark","thread":{"id":"t1","entries":["a"],"viewer":{"open":"board"},"diff":null,"swarm":null}});
+        assert_eq!(picture_skip_mask(&old_data, &old_thread, &new_side), 0);
+
+        let new_thread = json!({"projects":[{"id":"p1"}],"theme":"dark","thread":{"id":"t2","entries":[],"viewer":{"open":"board"},"diff":null,"swarm":null}});
+        assert_eq!(picture_skip_mask(&old_data, &old_thread, &new_thread), 0);
     }
 }
