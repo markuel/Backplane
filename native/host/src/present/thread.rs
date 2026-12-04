@@ -791,12 +791,18 @@ pub fn thread_object_checked(st: &State, hub: &str, thread: &str, params: &Value
                 || n.get("kids").and_then(Value::as_array).is_some_and(|k| has_file_link(k))
         })
     }
+    let rel_cache: std::cell::RefCell<std::collections::HashMap<String, bool>> = Default::default();
     let filter_blocks = |b: &mut Vec<Value>| {
         if !has_file_link(b) { return }
         if unbound || proj_root.is_empty() {
             md::links::filter_file_links(b, &|_| false);
         } else if !thread.contains('~') {
-            md::links::filter_file_links(b, &|href| md::links::rel_exists_in_roots(&rel_roots, href));
+            md::links::filter_file_links(b, &|href| {
+                if let Some(&ok) = rel_cache.borrow().get(href) { return ok; }
+                let ok = md::links::rel_exists_in_roots(&rel_roots, href);
+                rel_cache.borrow_mut().insert(href.to_string(), ok);
+                ok
+            });
         }
     };
     {
@@ -812,10 +818,20 @@ pub fn thread_object_checked(st: &State, hub: &str, thread: &str, params: &Value
     for e in entries.iter_mut() { if e["kind"] == "act" { let id = e["id"].as_str().unwrap_or("").to_string();
         if let Some(c) = st.settings.get(&crate::agents::halt::key(thread, &id)).and_then(|c| serde_json::from_str::<Value>(c).ok()) { *e = crate::agents::halt::entry(&id, e["text"].as_str().unwrap_or(""), &c) } } }
     crate::agents::halt::drop_echoes(&mut entries);
+    let mut thread_skills: Option<(String, bool, Vec<crate::agents::skills::Found>)> = None;
+    let load_thread_skills = || {
+        let (cwd, prov, project, bot, iso) = crate::session::composer::mention::thread_skill_scope(st, thread);
+        let model = st.threads.get(thread).map(|t| t.model.as_str()).unwrap_or("");
+        let skills = crate::agents::skills::for_thread(&crate::agents::skills::popup_index(&cwd), &prov, model, &project, &bot);
+        (prov, iso, skills)
+    };
     for e in entries.iter_mut() {
         if e["kind"] == "term" { let id = e["id"].as_str().unwrap_or("").to_string(); e["key"] = json!(term_key(thread, &id)); }
         if e["kind"] == "user" { let text = e["text"].as_str().unwrap_or("").to_string(); let mut refs = crate::session::composer::mention::refs_in(st, hub, &text);
-            if text.contains('$') { let (cwd, prov, project, bot, iso) = crate::session::composer::mention::thread_skill_scope(st, thread); let model = st.threads.get(thread).map(|t| t.model.as_str()).unwrap_or(""); let skills = crate::agents::skills::for_thread(&crate::agents::skills::popup_index(&cwd), &prov, model, &project, &bot); refs.extend(crate::agents::skills::chips(&skills, &text, &prov, iso)); }
+            if text.contains('$') {
+                let (prov, iso, skills) = thread_skills.get_or_insert_with(&load_thread_skills);
+                refs.extend(crate::agents::skills::chips(skills, &text, prov, *iso));
+            }
             if !refs.is_empty() { e["refs"] = Value::Array(refs); } }
     }
     o.insert("entries".into(), Value::Array(entries));
@@ -846,7 +862,13 @@ pub fn thread_object_checked(st: &State, hub: &str, thread: &str, params: &Value
     o.insert("commands".into(), crate::session::composer::words());
     // the reference popup (`@bot >thread %project #room`), from this hub's own state at the composer caret
     let caret = crate::session::composer::caret_of(&params["session"], thread, draft);
-    let refs = Value::Array(crate::session::composer::mention::rows_at(st, thread, draft, caret));
+    let tok = crate::session::composer::mention::token_at(draft, caret);
+    let refs = Value::Array(if tok.starts_with('$') {
+        let (prov, iso, skills) = thread_skills.get_or_insert_with(&load_thread_skills);
+        crate::agents::skills::rows(skills, tok, prov, *iso)
+    } else {
+        crate::session::composer::mention::rows_at(st, thread, draft, caret)
+    });
     let c = crate::session::composer::fields_at(draft, caret, running, !atts.is_empty(), t.provider == "claude", &refs, lang).ok_or("composer.language")?;
     for (k, v) in state_keys { o.insert(k, v); }
     if caret != draft.len() { o.insert("draftCaret".into(), json!(caret)); }

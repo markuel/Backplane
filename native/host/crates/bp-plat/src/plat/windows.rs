@@ -98,8 +98,11 @@ pub mod fs {
         fn mode(&self) -> u32 { if self.readonly() { 0o500 } else { 0o700 } } // the owner's alone: a profile's folders are private, and anything may run
         fn set_mode(&mut self, mode: u32) { self.set_readonly(mode & 0o222 == 0) }
         fn from_mode(mode: u32) -> Self {
-            // Permissions has no constructor on Windows: take a plain file's attributes (this program's) and set read-only from the mode
-            let mut p = std::env::current_exe().and_then(fs::metadata).or_else(|_| fs::metadata(std::env::temp_dir())).map(|m| m.permissions()).expect("a file to read attributes from");
+            // Permissions has no constructor on Windows: take a plain file's attributes (this program's) once and set read-only from the mode
+            static BASE: std::sync::OnceLock<fs::Permissions> = std::sync::OnceLock::new();
+            let mut p = BASE.get_or_init(|| {
+                std::env::current_exe().and_then(fs::metadata).or_else(|_| fs::metadata(std::env::temp_dir())).map(|m| m.permissions()).expect("a file to read attributes from")
+            }).clone();
             p.set_readonly(mode & 0o222 == 0); p
         }
     }
@@ -194,15 +197,34 @@ pub mod proc {
                 let mut l: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed(); l.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
                 SetInformationJobObject(job, JobObjectExtendedLimitInformation, &l as *const _ as *const _, std::mem::size_of_val(&l) as u32);
             }
+            let mut assigned = false;
             let p = OpenProcess(PROCESS_SET_QUOTA | PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
             if !p.is_null() {
                 if let Some(t) = started(p) { let mut g = STARTED.lock().unwrap_or_else(|e| e.into_inner()); let m = g.get_or_insert_with(Default::default);
                     // bounded: the leaders that have ended (their pid gone, or another process's now) are forgotten
                     if m.len() >= 4096 { m.retain(|q, at| { let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, *q); !h.is_null() && { let s = started(h) == Some(*at); CloseHandle(h); s } }); }
                     m.insert(pid, t); }
-                AssignProcessToJobObject(job, p); CloseHandle(p);
+                assigned = AssignProcessToJobObject(job, p) != 0; CloseHandle(p);
             }
-            if die_with_hub { KEPT.lock().unwrap_or_else(|e| e.into_inner()).push((pid, job as usize)) } else { CloseHandle(job); } // a closed handle leaves the job for as long as a process is in it
+            if die_with_hub && assigned {
+                let mut k = KEPT.lock().unwrap_or_else(|e| e.into_inner());
+                if k.len() >= 32 {
+                    k.retain(|(_, h)| {
+                        let mut info: JOBOBJECT_BASIC_ACCOUNTING_INFORMATION = std::mem::zeroed();
+                        let mut got = 0u32;
+                        let live = QueryInformationJobObject(
+                            *h as HANDLE,
+                            JobObjectBasicAccountingInformation,
+                            &mut info as *mut _ as *mut _,
+                            std::mem::size_of_val(&info) as u32,
+                            &mut got,
+                        ) != 0 && info.ActiveProcesses > 0;
+                        if !live { CloseHandle(*h as HANDLE); }
+                        live
+                    });
+                }
+                k.push((pid, job as usize));
+            } else { CloseHandle(job); } // a closed handle leaves the job for as long as a process is in it
         }
     }
     /// The machine's physical memory in bytes.
@@ -383,13 +405,15 @@ pub mod hub {
     pub fn launch(p: &std::ffi::OsStr) -> (std::ffi::OsString, Vec<std::ffi::OsString>) {
         let mapped = program(p); if mapped != p { return through_bp_sh(mapped, vec![]) }
         let path = std::path::Path::new(p);
-        let script = if path.components().count() > 1 || path.is_absolute() { Some(path.to_path_buf()).filter(|f| shebang(f).is_some()) } else {
+        let script: Option<(std::path::PathBuf, String)> = if path.components().count() > 1 || path.is_absolute() {
+            shebang(path).map(|line| (path.to_path_buf(), line))
+        } else {
             // a bare name: the first PATH folder that has it as a program or as a script decides
             let pathv = std::env::var_os("PATH").unwrap_or_default();
-            std::env::split_paths(&pathv).find_map(|d| { let exe = ["exe", "com", "cmd", "bat"].iter().any(|x| d.join(path).with_extension(x).is_file()); if exe { Some(None) } else { let f = d.join(path); shebang(&f).map(|_| Some(f)) } }).flatten()
+            std::env::split_paths(&pathv).find_map(|d| { let exe = ["exe", "com", "cmd", "bat"].iter().any(|x| d.join(path).with_extension(x).is_file()); if exe { Some(None) } else { let f = d.join(path); shebang(&f).map(|line| Some((f, line))) } }).flatten()
         };
-        let Some(f) = script else { return (p.to_os_string(), vec![]) };
-        let line = shebang(&f).unwrap_or_default(); let mut t: Vec<&str> = line.split_whitespace().collect();
+        let Some((f, line)) = script else { return (p.to_os_string(), vec![]) };
+        let mut t: Vec<&str> = line.split_whitespace().collect();
         if t.first().is_some_and(|x| x.ends_with("/env")) { t.remove(0); if t.first() == Some(&"-S") { t.remove(0); } }
         let Some(interp) = t.first().map(|x| x.rsplit('/').next().unwrap_or(x).to_string()) else { return (p.to_os_string(), vec![]) };
         let prog = match interp.as_str() { "sh" | "bash" | "dash" => program(std::ffi::OsStr::new(if interp == "bash" { "bash" } else { "sh" })), other => other.into() };

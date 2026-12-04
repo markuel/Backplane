@@ -8,7 +8,10 @@ use serde_json::{json, Value};
 
 pub const JSON: &str = include_str!("ledger.json");
 pub const NAMES: &[&str] = &["told_check", "told_mark", "task_board_list", "task_board_add", "task_board_update", "task_board_remove", "task_board_import"];
-pub fn defs() -> Vec<Value> { serde_json::from_str(JSON).unwrap_or_default() }
+pub fn defs() -> Vec<Value> {
+    static DEFS: std::sync::OnceLock<Vec<Value>> = std::sync::OnceLock::new();
+    DEFS.get_or_init(|| serde_json::from_str(JSON).unwrap_or_default()).clone()
+}
 
 type Res = (bool, Value);
 fn fail(m: &str) -> Res { (false, json!({"error":m})) }
@@ -237,12 +240,42 @@ pub fn parse(md: &str, w: &World, init: &str, fixed: bool) -> (Vec<Imp>, Vec<Str
     (items, skipped)
 }
 
+/// Values of a `board.*` or `told.*` family from `World::settings` (kept in RAM by `bots::world`), reverse key order to match `Model::settings`.
+fn world_family<'a>(w: &'a World, pre: &str) -> Vec<(&'a str, &'a str)> {
+    let mut out: Vec<(&'a str, &'a str)> = w.settings.iter()
+        .filter(|(k, v)| k.starts_with(pre) && !v.is_empty())
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .collect();
+    out.sort_unstable_by(|a, b| b.0.cmp(a.0));
+    out
+}
+
+/// Told.all from `World::settings`, newest first.
+pub(super) fn told_all_in(w: &World) -> Vec<Told> {
+    let mut v: Vec<Told> = world_family(w, "told.").into_iter().filter_map(|(_, x)| {
+        let o: Value = serde_json::from_str(x).ok()?;
+        Some(Told { key: gs(&o, "key").into(), text: gs(&o, "text").into(), channel: gsd(&o, "channel", "other").into(), bot: gs(&o, "bot").into(), at: gnat(&o, "at", 0) })
+    }).collect();
+    v.sort_by(|a, b| b.at.cmp(&a.at));
+    v
+}
+
+/// Tb.all from `World::settings` (Tb.order sorts them).
+pub(super) fn board_all_in(w: &World) -> Vec<Item> {
+    world_family(w, "board.").into_iter().filter_map(|(k, x)| {
+        let o: Value = serde_json::from_str(x).ok()?;
+        Some(Item::stored(k.strip_prefix("board.")?, &o))
+    }).collect()
+}
+
+/// O(1) lookup of a single board item from `World::settings`.
+fn board_get_in(w: &World, id: &str) -> Option<Item> {
+    let raw = w.settings.get(&format!("board.{id}")).filter(|v| !v.is_empty())?;
+    let o: Value = serde_json::from_str(raw).ok()?;
+    Some(Item::stored(id, &o))
+}
+
 impl Bots {
-    /// the values of a family of settings, by key: a removed record has no value in the model's index
-    async fn family(&self, pre: &str) -> Vec<(String, String)> {
-        let lines: Vec<(String, u32)> = { let m = self.hub.model().await; m.settings_with_prefix(pre).map(|(k, s)| (k.to_string(), s)).collect() };
-        lines.into_iter().filter_map(|(k, s)| { let v: Value = serde_json::from_str(&self.hub.store.get(s as usize - 1).ok()?).ok()?; Some((k, v["value"].as_str()?.to_string())) }).collect()
-    }
     /// The Inbox's Reminders & tasks (present/home.rs `agenda`): the reminders still to come, soonest first, then the open items of the task board in
     /// the board's own order (doing, blocked, todo; earliest due first). Kept for the presenter, which reads no log: the ticker calls this.
     pub(crate) async fn agenda_refresh(&self) {
@@ -256,20 +289,10 @@ impl Bots {
             let text = if trim(&r.prompt).is_empty() { r.name.as_str() } else { r.prompt.as_str() };
             json!({"id":format!("reminder:{}",r.id),"kind":"reminder","title":take(trim(text.lines().next().unwrap_or("")), 140),"when":format!("{} ({})", rule.show(r.once), super::sched_text::rel(now, r.once)),
                 "status":if r.once <= now { "due" } else { "" },"project":"","owner":w.bot(&r.bot).map_or(String::new(), |b| b.name.clone()),"nav":w.bot(&r.bot).map_or(String::new(), |b| b.thread.clone())}) }).collect();
-        let mut xs = self.board_all().await; xs.retain(|t| rank(&t.status) < 3); order(&mut xs);
+        let mut xs = board_all_in(&w); xs.retain(|t| rank(&t.status) < 3); order(&mut xs);
         rows.extend(xs.iter().take(TASKS).map(|t| json!({"id":format!("task:{}",t.id),"kind":"task","title":take(trim(&t.title), 140),"when":if t.due.is_empty() { String::new() } else { format!("due {}", t.due) },
             "status":t.status,"project":Self::proj_name(&w, &t.project),"owner":Self::owner_name(&w, &t.owner),"nav":""})));
         crate::present::home::agenda_set(rows);
-    }
-    /// Told.all: every record, newest first
-    pub(super) async fn told_all(&self) -> Vec<Told> {
-        let mut v: Vec<Told> = self.family("told.").await.iter().rev().filter_map(|(_, x)| { let o: Value = serde_json::from_str(x).ok()?;
-            Some(Told { key: gs(&o, "key").into(), text: gs(&o, "text").into(), channel: gsd(&o, "channel", "other").into(), bot: gs(&o, "bot").into(), at: gnat(&o, "at", 0) }) }).collect();
-        v.sort_by(|a, b| b.at.cmp(&a.at)); v
-    }
-    /// Tb.all: every item (Tb.order sorts them)
-    pub(super) async fn board_all(&self) -> Vec<Item> {
-        self.family("board.").await.iter().rev().filter_map(|(k, x)| { let o: Value = serde_json::from_str(x).ok()?; Some(Item::stored(k.strip_prefix("board.")?, &o)) }).collect()
     }
     fn tb_json(w: &World, t: &Item) -> Value {
         let mut o = serde_json::Map::new(); o.insert("ownerName".into(), json!(Self::owner_name(w, &t.owner))); o.insert("projectName".into(), json!(Self::proj_name(w, &t.project)));
@@ -296,7 +319,7 @@ impl Bots {
         match name {
             "told_check" => {
                 if trim(gs(a, "key")).is_empty() && trim(gs(a, "text")).is_empty() { return fail("give a key or a text to check") }
-                let all = self.told_all().await;
+                let all = told_all_in(w);
                 let rows: Vec<Value> = check(&all, now, gs(a, "key"), gs(a, "text"), gnat(a, "days", 0)).into_iter().map(|t| {
                     let name = if t.bot.is_empty() { String::new() } else { w.bot(&t.bot).map_or(String::new(), |b| b.name.clone()) };
                     json!({"key":t.key,"text":t.text,"channel":t.channel,"bot":name,"at":t.at,"ago":ago(now, t.at)}) }).collect();
@@ -313,7 +336,7 @@ impl Bots {
                 let (ow, pr) = (own(w, &bot, gs(a, "owner")), proj_res(w, trim(gs(a, "project"))));
                 let err = first(&[&ow.1, &pr.1]); if !err.is_empty() { return fail(&err) }
                 let status = trim(gs(a, "status")); let all = a.get("all").and_then(Value::as_bool).unwrap_or(false);
-                let mut xs = filter(self.board_all().await, status, &ow.0, &pr.0, trim(gs(a, "group")));
+                let mut xs = filter(board_all_in(w), status, &ow.0, &pr.0, trim(gs(a, "group")));
                 if status.is_empty() && !all { xs.retain(|t| rank(&t.status) < 3) } // Tb.open
                 order(&mut xs);
                 (true, json!({"text":xs.iter().map(|t| Self::tb_line(w, t)).collect::<Vec<_>>().join("\n"),"items":xs.iter().map(|t| Self::tb_json(w, t)).collect::<Vec<_>>()}))
@@ -324,12 +347,12 @@ impl Bots {
             }
             "task_board_update" => {
                 if id.is_empty() { return fail("an id is needed") }
-                let Some(old) = self.board_all().await.into_iter().find(|t| t.id == id) else { return fail(&format!("no item {id}")) };
+                let Some(old) = board_get_in(w, &id) else { return fail(&format!("no item {id}")) };
                 match make(w, now, &by, &me(a, &bot), &old) { Ok(t) => self.ledger_save(w, now, vec![t.set()], json!({"id":id})).await, Err(e) => fail(&e) }
             }
             "task_board_remove" => {
                 if id.is_empty() { return fail("an id is needed") }
-                if !self.board_all().await.iter().any(|t| t.id == id) { return fail(&format!("no item {id}")) }
+                if board_get_in(w, &id).is_none() { return fail(&format!("no item {id}")) }
                 self.ledger_save(w, now, vec![json!({"$":"SettingSet","key":format!("board.{id}"),"value":"","at":now})], json!({"id":id})).await
             }
             "task_board_import" => self.tb_import(w, now, &by, &bot, a).await,
@@ -344,19 +367,19 @@ impl Bots {
             "board.set" => {
                 let o = body("item"); let id = trim(gs(&o, "id")).to_string();
                 let old = if id.is_empty() { Item { id: self.hub_id("b", now), status: "todo".into(), at: now, updated: now, ..Default::default() } }
-                    else { match self.board_all().await.into_iter().find(|t| t.id == id) { Some(t) => t, None => return fail(&format!("no item {id}")) } };
+                    else { match board_get_in(w, &id) { Some(t) => t, None => return fail(&format!("no item {id}")) } };
                 match make(w, now, "person", &me(&o, ""), &old) { Ok(t) => { let id = t.id.clone(); self.ledger_save(w, now, vec![t.set()], json!({"id":id,"item":Self::tb_json(w, &t)})).await } Err(e) => fail(&e) }
             }
             "board.drop" => self.ledger_call(w, "", "task_board_remove", p, now).await,
             "rules.set" => {
                 let o = body("rule"); let id = trim(gs(&o, "id")).to_string();
                 let old: Value = if id.is_empty() { json!({"id":self.hub_id("r", now),"on":true,"enforce":false,"at":now}) } else {
-                    match self.family("rule.").await.into_iter().find(|(k, _)| k[5..] == id) { Some((_, v)) => serde_json::from_str(&v).unwrap_or(json!({"id":id,"at":now})), None => return fail(&format!("no rule {id}")) } };
+                    match self.hub.setting(&format!("rule.{id}")).await.filter(|v| !v.is_empty()) { Some(v) => serde_json::from_str(&v).unwrap_or(json!({"id":id,"at":now})), None => return fail(&format!("no rule {id}")) } };
                 match rule_make(w, now, &o, &old) { Ok(r) => { let id = gs(&r, "id").to_string(); self.ledger_save(w, now, vec![json!({"$":"SettingSet","key":format!("rule.{id}"),"value":r.to_string(),"at":now})], json!({"id":id,"rule":r})).await } Err(e) => fail(&e) }
             }
             "rules.drop" => {
                 let id = trim(gs(p, "id")); if id.is_empty() { return fail("an id is needed") }
-                if !self.family("rule.").await.iter().any(|(k, _)| k[5..] == *id) { return fail(&format!("no rule {id}")) }
+                if self.hub.setting(&format!("rule.{id}")).await.filter(|v| !v.is_empty()).is_none() { return fail(&format!("no rule {id}")) }
                 self.ledger_save(w, now, vec![json!({"$":"SettingSet","key":format!("rule.{id}"),"value":"","at":now})], json!({"id":id})).await
             }
             _ => fail("unknown request"),
@@ -371,12 +394,12 @@ impl Bots {
         let (pr, ow) = (proj_res(w, project), owner_res(w, trim(gs(&o, "owner"))));
         let err = first(&[&pr.1, &ow.1]); if !err.is_empty() { return fail(&err) }
         let (items, skipped) = parse(md, w, &pr.0, !project.is_empty());
-        let mut seen: Vec<String> = self.board_all().await.iter().map(|t| dupkey(&t.group, &t.title)).collect();
+        let mut seen: std::collections::HashSet<String> = board_all_in(w).iter().map(|t| dupkey(&t.group, &t.title)).collect();
         let base = self.hub_id("b", now); let (mut evs, mut added, mut dups) = (vec![], 0u64, 0u64);
         for (idx, i) in items.into_iter().enumerate() {
             let t = Item { id: format!("{base}-{idx}"), title: i.title, status: i.status, owner: ow.0.clone(), project: i.project, due: i.due, group: take(&i.group, 80), links: vec![], notes: take(&i.notes, 4000), at: now, updated: now, by: by.into() };
             let k = dupkey(&t.group, &t.title);
-            if seen.contains(&k) { dups += 1 } else { seen.push(k); evs.push(t.set()); added += 1 }
+            if !seen.insert(k) { dups += 1 } else { evs.push(t.set()); added += 1 }
         }
         self.ledger_save(w, now, evs, json!({"added":added,"duplicates":dups,"skipped":skipped})).await
     }

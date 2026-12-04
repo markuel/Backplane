@@ -4,9 +4,10 @@
 //! ~/.agents/skills, <project>/.agents/skills. Backplane's own: KiStack's skills, <hub home>/skills and the bundled ones (<hub home>/bundled/skills, bundled.rs).
 //! A skill the thread's provider loads itself is "native": Claude gets `/name`, Codex its own `$name`. Any other is "read": the turn's text names the SKILL.md to read first.
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Instant;
 
 // ---- skills ----
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -138,7 +139,30 @@ pub fn directories(cwd: &Path) -> Vec<PathBuf> {
 
 struct Root { dir: PathBuf, kind: Kind, group: String, plugin: String, scope: &'static str, kistack: bool }
 
-fn read_json(p: &Path) -> Value { std::fs::read_to_string(p).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or(Value::Null) }
+static JSON_CACHE: OnceLock<Mutex<HashMap<PathBuf, (Option<(u128, u64)>, Arc<Value>)>>> = OnceLock::new();
+
+fn file_stamp(p: &Path) -> Option<(u128, u64)> {
+    let m = std::fs::metadata(p).ok()?;
+    let t = m.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_nanos()).unwrap_or(0);
+    Some((t, m.len()))
+}
+
+fn read_json(p: &Path) -> Arc<Value> {
+    let stamp = file_stamp(p);
+    let cache = JSON_CACHE.get_or_init(Default::default);
+    if let Some((s, v)) = cache.lock().unwrap().get(p) {
+        if *s == stamp { return v.clone(); }
+    }
+    let v = Arc::new(if stamp.is_some() {
+        std::fs::read_to_string(p).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or(Value::Null)
+    } else {
+        Value::Null
+    });
+    let mut g = cache.lock().unwrap();
+    if g.len() > 64 { g.clear(); }
+    g.insert(p.to_path_buf(), (stamp, v.clone()));
+    v
+}
 
 /// Every folder skills may sit in, for a thread working in `cwd`.
 fn roots(env: &Env, cwd: &str) -> Vec<Root> {
@@ -275,8 +299,9 @@ pub fn prompt_index(ss: &[Found], provider: &str, isolated: bool) -> String {
 
 pub fn scan_all(env: &Env, cwd: &str) -> Vec<Found> {
     let mut out: Vec<Found> = vec![];
+    let mut seen_paths: HashSet<String> = HashSet::new();
     let reg = crate::skillx::model::Registry::load(&env.hub_home);
-    let mut registered_ids = std::collections::HashSet::new();
+    let mut registered_ids = HashSet::new();
 
     for entry in &reg.skills {
         registered_ids.insert(entry.id.clone());
@@ -286,6 +311,7 @@ pub fn scan_all(env: &Env, cwd: &str) -> Vec<Found> {
         let description = if !entry.description.is_empty() { entry.description.clone() } else { s.description };
         let provider = if !entry.providers.is_empty() { entry.providers.join(",") } else { s.provider };
         let model_pattern = if !entry.model_pattern.is_empty() { entry.model_pattern.clone() } else { s.model_pattern };
+        seen_paths.insert(s.path.clone());
         out.push(Found {
             name: entry.id.clone(),
             bare: entry.id.clone(),
@@ -313,7 +339,7 @@ pub fn scan_all(env: &Env, cwd: &str) -> Vec<Found> {
             let Some(t) = read_skill(&p) else { continue };
             let s = parse_skill(&t, d.strip_suffix(".md").unwrap_or(&d), &p.to_string_lossy());
             let name = if r.plugin.is_empty() { s.name.clone() } else { format!("{}:{}", r.plugin, s.name) };
-            if out.iter().any(|f| f.path == s.path) { continue }
+            if !seen_paths.insert(s.path.clone()) { continue }
             let enabled = !(r.kind == Kind::Hub && !r.kistack && reg.disabled_bundled.iter().any(|b| b == &name || b == &d));
             out.push(Found {
                 name,
@@ -351,13 +377,42 @@ fn fingerprint(env: &Env, cwd: &str) -> u64 {
     h.finish()
 }
 
-static CACHE: OnceLock<Mutex<HashMap<String, (u64, Arc<Vec<Found>>)>>> = OnceLock::new();
-/// The skills for `cwd`, rescanned only when a folder changed.
+static CACHE: OnceLock<Mutex<HashMap<String, (Instant, u64, Arc<Vec<Found>>)>>> = OnceLock::new();
+/// The skills for `cwd`, rescanned only when a folder changed (with a short hot-hit TTL outside tests).
 pub fn index(env: &Env, cwd: &str) -> Arc<Vec<Found>> {
-    let fp = fingerprint(env, cwd); let key = format!("{}|{}|{cwd}", env.home, env.hub_home.display());
+    let key = format!(
+        "{}|{}|{}|{}|{cwd}",
+        env.home,
+        env.hub_home.display(),
+        env.kistack.as_deref().map(|p| p.to_string_lossy()).unwrap_or_default(),
+        env.codex_home.as_deref().unwrap_or(""),
+    );
     let m = CACHE.get_or_init(Default::default);
-    if let Some((f, v)) = m.lock().unwrap().get(&key) { if *f == fp { return v.clone() } }
-    let v = Arc::new(scan_all(env, cwd)); let mut g = m.lock().unwrap(); if g.len() > 64 { g.clear() } g.insert(key, (fp, v.clone())); v
+    #[cfg(not(test))]
+    {
+        let now = Instant::now();
+        if let Some((at, _, v)) = m.lock().unwrap().get(&key) {
+            if now.duration_since(*at) < std::time::Duration::from_secs(3) {
+                return v.clone();
+            }
+        }
+    }
+    let fp = fingerprint(env, cwd);
+    let now = Instant::now();
+    {
+        let mut g = m.lock().unwrap();
+        if let Some((at, f, v)) = g.get_mut(&key) {
+            if *f == fp {
+                *at = now;
+                return v.clone();
+            }
+        }
+    }
+    let v = Arc::new(scan_all(env, cwd));
+    let mut g = m.lock().unwrap();
+    if g.len() > 64 { g.clear() }
+    g.insert(key, (now, fp, v.clone()));
+    v
 }
 /// The popup's index, over the environment set at start.
 pub fn popup_index(cwd: &str) -> Arc<Vec<Found>> { match ENV.get() { Some(e) => index(e, cwd), None => Arc::new(vec![]) } }

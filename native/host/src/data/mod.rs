@@ -270,20 +270,71 @@ pub(super) fn run_hidden(thread: &str) -> bool {
     crate::state::is_mail_run_id(thread)
         || crate::statehost::policies().and_then(|p| p.with_state(|st| st.run_hidden(thread))).unwrap_or(false)
 }
+fn project_rows_local<'a>(m: &'a crate::model::Model, asks: &HashMap<String, u64>, only_id: Option<&'a str>) -> Vec<(u64, String, Value)> {
+    let eligible = |id: &str, p: &crate::model::ProjectMeta| -> bool {
+        !p.removed && id != crate::sidebar::SCRATCH && !crate::sidebar::is_chats(id)
+    };
+    let proj_ids: Vec<&'a str> = match only_id {
+        Some(id) => match m.projects.get(id) {
+            Some(p) if eligible(id, p) => vec![id],
+            _ => return vec![],
+        },
+        None => m.projects.iter().filter(|(id, p)| eligible(id, p)).map(|(id, _)| id.as_str()).collect(),
+    };
+    if proj_ids.is_empty() { return vec![] }
+
+    #[derive(Default)]
+    struct Agg { count: usize, settled: usize, updated: u64, waiting: u64 }
+    let aggregate = |st: Option<&crate::state::State>| -> (HashMap<&'a str, Agg>, HashMap<&'a str, (String, String, String)>) {
+        let mut aggs: HashMap<&str, Agg> = HashMap::with_capacity(proj_ids.len());
+        for (i, t) in &m.threads {
+            if t.deleted { continue }
+            if let Some(want) = only_id { if t.project != want { continue } }
+            let hidden = crate::state::is_mail_run_id(i) || st.map_or(false, |s| s.run_hidden(i));
+            if hidden { continue }
+            let a = aggs.entry(t.project.as_str()).or_default();
+            if !t.archived {
+                a.count += 1;
+                if st.and_then(|s| s.threads.get(i)).map_or(false, |th| shelf_flags(th).1) {
+                    a.settled += 1;
+                }
+            }
+            a.updated = a.updated.max(t.activity.max(t.created));
+            if let Some(&w) = asks.get(i) { a.waiting += w; }
+        }
+        let mut badges: HashMap<&str, (String, String, String)> = HashMap::with_capacity(proj_ids.len());
+        if let Some(s) = st {
+            for &id in &proj_ids {
+                let pick = s.settings.get(&format!("project.pick.{id}")).cloned().unwrap_or_default();
+                let color = s.settings.get(&format!("project.color.{id}")).cloned().unwrap_or_default();
+                let icon = s.settings.get(&format!("project.icon.{id}")).cloned().unwrap_or_default();
+                badges.insert(id, (pick, color, icon));
+            }
+        }
+        (aggs, badges)
+    };
+    let (aggs, badges) = crate::statehost::policies()
+        .and_then(|p| p.with_state(|st| aggregate(Some(st))))
+        .unwrap_or_else(|| aggregate(None));
+
+    let mut out = Vec::with_capacity(proj_ids.len());
+    for id in proj_ids {
+        let Some(p) = m.projects.get(id) else { continue };
+        let a = aggs.get(id);
+        let (count, settled, updated, waiting) = a.map_or((0, 0, 0, 0), |a| (a.count, a.settled, a.updated, a.waiting));
+        let (pick, color_raw, icon_raw) = badges.get(id).map_or(("", "", ""), |(a, b, c)| (a.as_str(), b.as_str(), c.as_str()));
+        let color = crate::present::badge::color_eff(color_raw, pick, id).to_string();
+        let updated_ms = ms(updated);
+        let mut row = json!({"id":id,"title":p.title,"root":p.root,"origin":crate::mirror::origin_of_root(&p.root),"threadCount":count,"settledCount":settled,"updatedAt":updated_ms,"waiting":waiting,
+            "icon":crate::present::badge::icon_eff(icon_raw, pick, &p.title),"css":crate::present::badge::css_of(&color),"color":color});
+        if folder_gone(&p.root) { row["gone"] = json!(true) }
+        out.push((updated_ms, id.to_string(), row));
+    }
+    out
+}
+
 fn project_json(m: &crate::model::Model, id: &str, asks: &HashMap<String, u64>) -> Option<Value> {
-    let settled = m.threads.iter().filter(|(i, t)| t.project == id && !t.deleted && !t.archived && !run_hidden(i) && flags_of(i).1).count();
-    if id == crate::sidebar::SCRATCH || crate::sidebar::is_chats(id) { return None } // Conversation history (`history.list`) or Quick chats, not a project to start a thread in
-    let p = m.projects.get(id).filter(|p| !p.removed)?;
-    let ts: Vec<_> = m.threads.iter().filter(|(i, t)| t.project == id && !t.deleted && !run_hidden(i)).collect();
-    let count = ts.iter().filter(|(_, t)| !t.archived).count();
-    let updated = ts.iter().map(|(_, t)| t.activity.max(t.created)).max().unwrap_or(0);
-    let waiting: u64 = ts.iter().map(|(i, _)| asks.get(*i).copied().unwrap_or(0)).sum();
-    let pick = setting_of(&format!("project.pick.{id}"));
-    let color = crate::present::badge::color_eff(&setting_of(&format!("project.color.{id}")), &pick, id).to_string();
-    let mut row = json!({"id":id,"title":p.title,"root":p.root,"origin":crate::mirror::origin_of_root(&p.root),"threadCount":count,"settledCount":settled,"updatedAt":ms(updated),"waiting":waiting,
-        "icon":crate::present::badge::icon_eff(&setting_of(&format!("project.icon.{id}")), &pick, &p.title),"css":crate::present::badge::css_of(&color),"color":color});
-    if folder_gone(&p.root) { row["gone"] = json!(true) }
-    Some(row)
+    project_rows_local(m, asks, Some(id)).into_iter().next().map(|x| x.2)
 }
 /// A project whose folder is not there any more (moved, deleted, an unplugged drive): its row says `gone`, and a phone's project page says so in red
 /// under the path, as the desktop's page does. Read when the row is built (one stat), never polled.
@@ -304,7 +355,10 @@ pub(super) fn with_far<R>(hub: &Hub, want: &str, f: impl FnOnce(&machines::Far, 
 /// this hub's copy, else a linked machine's, holds the others' counts; `key`, `machines` (chips), `default` (where new work runs) on each.
 fn merged_rows(g: &crate::model::Model, asks: &HashMap<String, u64>, far: &machines::Far, un: &crate::present::screen::Unified) -> Vec<(u64, String, Value)> {
     let ps = machines::partners(far, "", un.far);
-    let mut items: Vec<(u64, String, Value)> = g.projects.keys().filter_map(|i| project_json(g, i, asks).map(|mut v| { if let Some(x) = ps.get(i) { machines::join_project(&mut v, x, un) } (v["updatedAt"].as_u64().unwrap_or(0), i.clone(), v) })).collect();
+    let mut items: Vec<(u64, String, Value)> = project_rows_local(g, asks, None).into_iter().map(|(_, i, mut v)| {
+        if let Some(x) = ps.get(&i) { machines::join_project(&mut v, x, un) }
+        (v["updatedAt"].as_u64().unwrap_or(0), i, v)
+    }).collect();
     items.extend(machines::project_rows(far, "", un.far, un).into_iter().map(|(a, i, mut v)| { if let Some(x) = ps.get(&i) { machines::join_project(&mut v, x, un) } (a, i, v) }));
     items.extend(machines::off_rows(un));
     for it in items.iter_mut() { machines::merged_fields(&mut it.2, un); }
@@ -312,7 +366,24 @@ fn merged_rows(g: &crate::model::Model, asks: &HashMap<String, u64>, far: &machi
 }
 /// One merged project row by its id ("" pick), for a push.
 fn merged_row(hub: &Hub, g: &crate::model::Model, asks: &HashMap<String, u64>, id: &str) -> Option<Value> {
-    with_far(hub, "", |far, un, _| merged_rows(g, asks, far, un).into_iter().find(|x| x.1 == id).map(|x| x.2))
+    with_far(hub, "", |far, un, _| {
+        let ps = machines::partners(far, "", un.far);
+        if let Some(mut v) = project_json(g, id, asks) {
+            if let Some(x) = ps.get(id) { machines::join_project(&mut v, x, un) }
+            machines::merged_fields(&mut v, un);
+            return Some(v);
+        }
+        if let Some((_, _, mut v)) = machines::project_rows(far, "", un.far, un).into_iter().find(|x| x.1 == id) {
+            if let Some(x) = ps.get(id) { machines::join_project(&mut v, x, un) }
+            machines::merged_fields(&mut v, un);
+            return Some(v);
+        }
+        if let Some((_, _, mut v)) = machines::off_rows(un).into_iter().find(|x| x.1 == id) {
+            machines::merged_fields(&mut v, un);
+            return Some(v);
+        }
+        None
+    })
 }
 /// Builds a batch of local and far thread rows, computing `signal::index` and `ComboCache` once per state.
 pub(super) fn thread_rows_batch(hub: &Hub, g: &crate::model::Model, ids: &[String], asks: &HashMap<String, u64>, join: &HashMap<String, String>) -> HashMap<String, Value> {
@@ -939,10 +1010,19 @@ async fn call(hub: &Arc<Hub>, c: &mut Conn, m: &str, p: &Value, is_browser: bool
             let lim = limit_of(p, 50, 200);
             // the linked machines' threads are listed with this hub's, newest first across machines (`machine`: "" every machine, "@here", or one machine's name)
             let (mut keyed, join, chips) = with_far(hub, s(p, "machine"), |far, un, pick| {
-                let mut keyed: Vec<(u64, String)> = if machines::here_on(pick) { g.threads.iter().filter(|(i, t)| !t.deleted && !run_hidden(i) && t.archived == arch && (proj.is_empty() || t.project == proj) && t.project != crate::sidebar::SCRATCH && !moved(i, &t.project)).filter_map(|(i, t)| {
-                    let (_, settled, at) = flags_of(i);
-                    if want.map_or(false, |w| w != settled) { return None }
-                    Some((if want == Some(true) { at } else { ms(t.activity.max(t.created)) }, i.clone())) }).collect() } else { vec![] };
+                let mut keyed: Vec<(u64, String)> = if machines::here_on(pick) {
+                    let collect_local = |st: Option<&crate::state::State>| -> Vec<(u64, String)> {
+                        g.threads.iter().filter(|(i, t)| {
+                            !t.deleted && t.archived == arch && (proj.is_empty() || t.project == proj) && t.project != crate::sidebar::SCRATCH
+                                && !crate::state::is_mail_run_id(i) && !st.map_or(false, |s| s.run_hidden(i)) && !moved(i, &t.project)
+                        }).filter_map(|(i, t)| {
+                            let (_, settled, at) = st.and_then(|s| s.threads.get(i)).map(shelf_flags).unwrap_or((false, false, 0));
+                            if want.map_or(false, |w| w != settled) { return None }
+                            Some((if want == Some(true) { at } else { ms(t.activity.max(t.created)) }, i.clone()))
+                        }).collect()
+                    };
+                    crate::statehost::policies().and_then(|pol| pol.with_state(|st| collect_local(Some(st)))).unwrap_or_else(|| collect_local(None))
+                } else { vec![] };
                 keyed.extend(machines::thread_keys(far, pick, un.far, proj, arch, want));
                 (keyed, un.far.clone(), machines::chips(far, un, pick))
             });
@@ -1188,12 +1268,33 @@ async fn deltas(hub: &Hub, lines: &[String], subs: &mut Subs) -> Vec<Value> {
     for pid in &moved { if let Some(pj) = merged_row(hub, &g, &asks, pid) { let key = (pj["threadCount"].as_u64().unwrap_or(0), pj["settledCount"].as_u64().unwrap_or(0));
         if subs.counts.insert(pid.clone(), key) != Some(key) { for sub in subs.lists() { out.push(d(sub, "project", json!({"project":pj}))) } } } }
     for th in &gone { for sub in subs.lists().into_iter().chain(subs.threads(th)) { out.push(d(sub, "thread.removed", json!({"id":th}))) } }
-    for (id, alive) in &projects { for sub in subs.lists() { match alive.then(|| merged_row(hub, &g, &asks, id)).flatten() { Some(p) => out.push(d(sub, "project", json!({"project":p}))), None => out.push(d(sub, "project.removed", json!({"id":id}))) } } }
+    for (id, alive) in &projects {
+        let lists = subs.lists();
+        if lists.is_empty() { continue }
+        let row = alive.then(|| merged_row(hub, &g, &asks, id)).flatten();
+        for sub in lists {
+            match &row {
+                Some(p) => out.push(d(sub, "project", json!({"project":p}))),
+                None => out.push(d(sub, "project.removed", json!({"id":id}))),
+            }
+        }
+    }
     out
 }
 /// The pushes for the linked machines' threads, which no log line of this hub announces: their mirrors are read again every few seconds, and what moved is pushed
 /// (`thread` rows to a lists subscription, `thread.removed`, and for an open far thread its new `entry` rows and its `turn`). Nothing is pushed when nothing moved.
 async fn far_pushes(hub: &Hub, subs: &mut Subs) -> Vec<Value> {
+    let has_linked = !hub.mirrors().names().is_empty() || !crate::net::registry::cached().is_empty();
+    let has_far_sub = subs.subs.iter().any(|(_, t)| matches!(t, Topic::Thread(x) if machines::is_far(x)));
+    let has_prior_far = subs.far_seen.as_ref().map_or(false, |m| !m.is_empty())
+        || subs.proj_seen.as_ref().map_or(false, |m| !m.is_empty());
+    if !has_linked && !has_far_sub && !has_prior_far {
+        if !subs.lists().is_empty() {
+            if subs.far_seen.is_none() { subs.far_seen = Some(HashMap::new()); }
+            if subs.proj_seen.is_none() { subs.proj_seen = Some(HashMap::new()); }
+        }
+        return vec![];
+    }
     let mut out = vec![];
     let join = with_far(hub, "", |_, un, _| un.far.clone());
     let g = hub.model().await; let asks = HashMap::new();
@@ -1213,7 +1314,7 @@ async fn far_pushes(hub: &Hub, subs: &mut Subs) -> Vec<Value> {
         let firstp = subs.proj_seen.is_none(); let before = subs.proj_seen.take().unwrap_or_default(); let mut now: HashMap<String, String> = HashMap::new();
         for (id, r) in &rows { let digest = r.to_string(); if !firstp && before.get(id) != Some(&digest) { for sub in subs.lists() { out.push(d(sub, "project", json!({"project":r}))) } } now.insert(id.clone(), digest); }
         if !firstp { for id in before.keys().filter(|i| !now.contains_key(*i)) { for sub in subs.lists() { out.push(d(sub, "project.removed", json!({"id":id}))) } } }
-        subs.proj_seen = Some(now);
+        subs.proj_seen = Some(if has_linked { now } else { HashMap::new() });
     }
     let open: Vec<String> = subs.subs.iter().filter_map(|(_, t)| match t { Topic::Thread(x) if machines::is_far(x) => Some(x.clone()), _ => None }).collect();
     if let Some(f) = hub.far() { for th in open {

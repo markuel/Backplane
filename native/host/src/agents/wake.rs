@@ -69,7 +69,8 @@ impl Book {
     fn save(&self, store: &crate::store::Store) { if crate::ckpt::due("wakes", self.at) { crate::ckpt::save_json(&Self::path(store), store, self.at, crate::ckpt::stamps::WAKES, self); crate::ckpt::saved("wakes", self.at) } }
     fn apply(&mut self, line: &str) {
         let Some(t) = crate::session::event_type(line) else { return };
-        if !matches!(t, "WakeSet" | "WakeDropped" | "SettingSet" | "ThreadDeleted") { return }
+        if !matches!(t, "WakeSet" | "WakeDropped" | "SettingSet") { return }
+        if t == "SettingSet" && !line.contains("\"wake.seen.") { return }
         let Ok(v) = serde_json::from_str::<Value>(line) else { return };
         let g = |k: &str| v.get(k).and_then(Value::as_str).unwrap_or("").to_string();
         match t {
@@ -87,8 +88,11 @@ impl Book {
 pub struct Wakes { ag: Arc<Agents>, book: Mutex<Book>, tailing: tokio::sync::Mutex<()> }
 
 pub fn defs(names: &[&str]) -> Vec<Value> {
-    let all: Value = serde_json::from_str(super::mcp::TOOLS_JSON).unwrap_or_default();
-    all["result"]["tools"].as_array().cloned().unwrap_or_default().into_iter().filter(|t| names.contains(&t["name"].as_str().unwrap_or(""))).collect()
+    static ALL: std::sync::OnceLock<Vec<Value>> = std::sync::OnceLock::new();
+    ALL.get_or_init(|| {
+        let all: Value = serde_json::from_str(super::mcp::TOOLS_JSON).unwrap_or_default();
+        all["result"]["tools"].as_array().cloned().unwrap_or_default()
+    }).iter().filter(|t| names.contains(&t["name"].as_str().unwrap_or(""))).cloned().collect()
 }
 
 impl Wakes {
@@ -117,19 +121,22 @@ impl Wakes {
         let from = self.book.lock().unwrap().at; if from >= total { return }
         let lines = match store.range(from, total) { Ok(l) => l, Err(_) => return };
         let mut ends: Vec<(String, u8, u64, Option<(String, u64)>)> = vec![]; let mut gone: Vec<String> = vec![];
-        for l in &lines {
-            self.book.lock().unwrap().apply(l);
-            let Some(t) = crate::session::event_type(l) else { continue };
-            if !matches!(t, "TurnChanged" | "AskOpened" | "ThreadDeleted") { continue }
-            let Ok(v) = serde_json::from_str::<Value>(l) else { continue };
-            let g = |k: &str| v.get(k).and_then(Value::as_str).unwrap_or("").to_string(); let at = v.get("at").and_then(Value::as_u64).unwrap_or(0);
-            match t {
-                "TurnChanged" => { let e = match g("state").as_str() { "completed" => 1, "failed" => 2, "interrupted" => 3, _ => 0 }; if e > 0 { ends.push((g("thread"), e, at, None)) } }
-                "AskOpened" => ends.push((g("thread"), 0, at, Some((g("id"), at)))),
-                _ => gone.push(g("id")),
+        {
+            let mut b = self.book.lock().unwrap();
+            for l in &lines {
+                b.apply(l);
+                let Some(t) = crate::session::event_type(l) else { continue };
+                if !matches!(t, "TurnChanged" | "AskOpened" | "ThreadDeleted") { continue }
+                let Ok(v) = serde_json::from_str::<Value>(l) else { continue };
+                let g = |k: &str| v.get(k).and_then(Value::as_str).unwrap_or("").to_string(); let at = v.get("at").and_then(Value::as_u64).unwrap_or(0);
+                match t {
+                    "TurnChanged" => { let e = match g("state").as_str() { "completed" => 1, "failed" => 2, "interrupted" => 3, _ => 0 }; if e > 0 { ends.push((g("thread"), e, at, None)) } }
+                    "AskOpened" => ends.push((g("thread"), 0, at, Some((g("id"), at)))),
+                    _ => gone.push(g("id")),
+                }
             }
+            b.at = total;
         }
-        self.book.lock().unwrap().at = total;
         for th in gone { let ids: Vec<String> = self.book.lock().unwrap().by(&th).iter().map(|w| w.id.clone()).collect(); if !ids.is_empty() { let at = now_s(); self.ag.commit_events(ids.into_iter().map(|id| json!({"$":"WakeDropped","id":id,"at":at})).collect()).await } }
         for (th, end, _, _) in &ends { if *end > 0 { plan_once_end(&self.ag, th).await } }
         for (th, end, at, ask) in ends { self.fire(&th, end, at, ask).await }
@@ -166,7 +173,10 @@ const NAMES: [&str; 3] = ["wake_on", "wake_list", "wake_cancel"];
 fn fail(m: &str) -> (bool, Value) { (false, json!({"error":m})) }
 
 impl super::mcp::ToolSet for WakeTools {
-    fn list(&self, _thread: &str) -> Vec<Value> { defs(&NAMES) }
+    fn list(&self, _thread: &str) -> Vec<Value> {
+        static LIST: std::sync::OnceLock<Vec<Value>> = std::sync::OnceLock::new();
+        LIST.get_or_init(|| defs(&NAMES)).clone()
+    }
     fn owns(&self, name: &str) -> bool { NAMES.contains(&name) }
     fn call<'a>(&'a self, thread: &'a str, name: &'a str, a: &'a Value) -> crate::api::Fut<'a, (bool, Value)> { Box::pin(async move { self.0.call(thread, name, a).await }) }
 }

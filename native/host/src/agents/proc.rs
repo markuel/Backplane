@@ -172,29 +172,50 @@ fn windows_store_package_roots(_: &str) -> Vec<PathBuf> { vec![] }
 
 /// Existing `app/resources` directories of installed Microsoft Store `OpenAI.Codex` (ChatGPT/Codex Desktop) packages.
 pub fn windows_store_codex_dirs() -> Vec<PathBuf> {
-    windows_store_package_roots(OPENAI_CODEX_STORE_FAMILY)
+    static CACHE: std::sync::Mutex<Option<(std::time::Instant, Vec<PathBuf>)>> = std::sync::Mutex::new(None);
+    let now = std::time::Instant::now();
+    if let Ok(g) = CACHE.lock() {
+        if let Some((at, dirs)) = g.as_ref() {
+            if now.duration_since(*at) < std::time::Duration::from_secs(30) {
+                return dirs.clone();
+            }
+        }
+    }
+    let dirs: Vec<PathBuf> = windows_store_package_roots(OPENAI_CODEX_STORE_FAMILY)
         .into_iter()
         .map(|root| store_codex_resources_dir(&root))
         .filter(|d| d.is_dir())
-        .collect()
+        .collect();
+    if let Ok(mut g) = CACHE.lock() {
+        *g = Some((now, dirs.clone()));
+    }
+    dirs
 }
 
-static CLI_VERSION_CACHE: std::sync::Mutex<Option<std::collections::HashMap<String, Vec<u64>>>> = std::sync::Mutex::new(None);
+static CLI_VERSION_CACHE: std::sync::Mutex<Option<std::collections::HashMap<String, (std::time::Instant, Option<Vec<u64>>)>>> = std::sync::Mutex::new(None);
 
 fn probe_cli_version(p: &Path, base: &[PathBuf], windows: bool) -> Option<Vec<u64>> {
     let stamp = path_stamp(p);
     if let Ok(g) = CLI_VERSION_CACHE.lock() {
-        if let Some(hit) = g.as_ref().and_then(|m| m.get(&stamp)) {
-            return Some(hit.clone());
+        if let Some((at, hit)) = g.as_ref().and_then(|m| m.get(&stamp)) {
+            if let Some(ver) = hit {
+                return Some(ver.clone());
+            }
+            #[cfg(not(test))]
+            if std::time::Instant::now().duration_since(*at) < std::time::Duration::from_secs(30) {
+                return None;
+            }
+            #[cfg(test)]
+            let _ = at;
         }
     }
-    let ver = run_cli_version(p, base, windows)?;
+    let ver = run_cli_version(p, base, windows);
     if let Ok(mut g) = CLI_VERSION_CACHE.lock() {
         let map = g.get_or_insert_with(std::collections::HashMap::new);
         if map.len() >= 64 { map.clear(); }
-        map.insert(stamp, ver.clone());
+        map.insert(stamp, (std::time::Instant::now(), ver.clone()));
     }
-    Some(ver)
+    ver
 }
 
 fn run_cli_version(p: &Path, base: &[PathBuf], windows: bool) -> Option<Vec<u64>> {
@@ -320,15 +341,43 @@ fn resolve_in(base: &[PathBuf], cli: &str, windows: bool, store_codex: &dyn Fn()
 
 fn codex_managed_front() -> Option<PathBuf> {
     let tools = crate::settings::tools_install::tools_dir();
-    let resolved = resolve_in_with_managed(
-        search_dirs(),
-        "codex",
-        cfg!(windows),
-        Some(tools.as_path()),
-        &windows_store_codex_dirs,
-        &|p| probe_cli_version(p, search_dirs(), cfg!(windows)),
-    )?;
-    crate::settings::tools_install::path_in_dir(&resolved, &tools, cfg!(windows)).then_some(tools)
+    #[cfg(not(test))]
+    {
+        static CACHE: std::sync::Mutex<Option<(std::time::Instant, PathBuf, Option<PathBuf>)>> = std::sync::Mutex::new(None);
+        let now = std::time::Instant::now();
+        if let Ok(g) = CACHE.lock() {
+            if let Some((at, cached_tools, res)) = g.as_ref() {
+                if *cached_tools == tools && now.duration_since(*at) < std::time::Duration::from_secs(5) {
+                    return res.clone();
+                }
+            }
+        }
+        let resolved = resolve_in_with_managed(
+            search_dirs(),
+            "codex",
+            cfg!(windows),
+            Some(tools.as_path()),
+            &windows_store_codex_dirs,
+            &|p| probe_cli_version(p, search_dirs(), cfg!(windows)),
+        );
+        let res = resolved.and_then(|r| crate::settings::tools_install::path_in_dir(&r, &tools, cfg!(windows)).then_some(tools.clone()));
+        if let Ok(mut g) = CACHE.lock() {
+            *g = Some((std::time::Instant::now(), tools, res.clone()));
+        }
+        return res;
+    }
+    #[cfg(test)]
+    {
+        let resolved = resolve_in_with_managed(
+            search_dirs(),
+            "codex",
+            cfg!(windows),
+            Some(tools.as_path()),
+            &windows_store_codex_dirs,
+            &|p| probe_cli_version(p, search_dirs(), cfg!(windows)),
+        )?;
+        crate::settings::tools_install::path_in_dir(&resolved, &tools, cfg!(windows)).then_some(tools)
+    }
 }
 
 #[cfg(test)]

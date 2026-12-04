@@ -24,41 +24,44 @@ fn strs(v: &Value) -> Vec<String> {
 }
 
 fn defs() -> Vec<Value> {
-    let scope_props = |p: &mut serde_json::Map<String, Value>| {
-        p.insert("providers".into(), arr("providers that get it (claude, codex, antigravity, agy, grok, opencode, muse, pi, omp); empty or absent: all"));
-        p.insert("projects".into(), arr("project ids whose threads get it; empty: all"));
-        p.insert("bots".into(), json!({"description": "bot ids that get it (human threads always get it); absent/null: every bot; []: no bots", "type": ["array", "null"], "items": {"type": "string"}}));
-        p.insert("model_pattern".into(), st("optional model glob pattern (e.g. claude-*, gpt-*)"));
-        p.insert("enabled".into(), json!({"type": "boolean", "description": "default true"}));
-    };
-    let mut add = json!({
-        "name": st("skill id/slug (lower case, digits, - and _) or display title"),
-        "description": st("short trigger description for <available_skills>"),
-        "content": st("SKILL.md markdown content (with or without YAML frontmatter)"),
-        "files": json!({"type": "object", "description": "optional extra files as relative path -> text content", "additionalProperties": {"type": "string"}}),
-        "local_path": st("instead of content: path to a local skill folder containing SKILL.md, or directly to a SKILL.md file"),
-        "git_url": st("instead of content: git repository URL containing the skill"),
-        "git_ref": st("optional git branch or tag when using git_url"),
-        "subpath": st("optional subdirectory inside the git repository containing SKILL.md"),
-        "overwrite": json!({"type": "boolean", "description": "replace an existing custom skill of the same id (default false)"}),
-    });
-    scope_props(add.as_object_mut().unwrap());
+    static DEFS: std::sync::OnceLock<Vec<Value>> = std::sync::OnceLock::new();
+    DEFS.get_or_init(|| {
+        let scope_props = |p: &mut serde_json::Map<String, Value>| {
+            p.insert("providers".into(), arr("providers that get it (claude, codex, antigravity, agy, grok, opencode, muse, pi, omp); empty or absent: all"));
+            p.insert("projects".into(), arr("project ids whose threads get it; empty: all"));
+            p.insert("bots".into(), json!({"description": "bot ids that get it (human threads always get it); absent/null: every bot; []: no bots", "type": ["array", "null"], "items": {"type": "string"}}));
+            p.insert("model_pattern".into(), st("optional model glob pattern (e.g. claude-*, gpt-*)"));
+            p.insert("enabled".into(), json!({"type": "boolean", "description": "default true"}));
+        };
+        let mut add = json!({
+            "name": st("skill id/slug (lower case, digits, - and _) or display title"),
+            "description": st("short trigger description for <available_skills>"),
+            "content": st("SKILL.md markdown content (with or without YAML frontmatter)"),
+            "files": json!({"type": "object", "description": "optional extra files as relative path -> text content", "additionalProperties": {"type": "string"}}),
+            "local_path": st("instead of content: path to a local skill folder containing SKILL.md, or directly to a SKILL.md file"),
+            "git_url": st("instead of content: git repository URL containing the skill"),
+            "git_ref": st("optional git branch or tag when using git_url"),
+            "subpath": st("optional subdirectory inside the git repository containing SKILL.md"),
+            "overwrite": json!({"type": "boolean", "description": "replace an existing custom skill of the same id (default false)"}),
+        });
+        scope_props(add.as_object_mut().unwrap());
 
-    let mut upd = json!({
-        "id": st("the skill id (from skill_list)"),
-        "name": st("updated display name"),
-        "description": st("updated trigger description"),
-        "content": st("updated SKILL.md markdown content"),
-        "files": json!({"type": "object", "description": "extra files to add or replace (relative path -> text content)", "additionalProperties": {"type": "string"}}),
-    });
-    scope_props(upd.as_object_mut().unwrap());
+        let mut upd = json!({
+            "id": st("the skill id (from skill_list)"),
+            "name": st("updated display name"),
+            "description": st("updated trigger description"),
+            "content": st("updated SKILL.md markdown content"),
+            "files": json!({"type": "object", "description": "extra files to add or replace (relative path -> text content)", "additionalProperties": {"type": "string"}}),
+        });
+        scope_props(upd.as_object_mut().unwrap());
 
-    vec![
-        schema("skill_list", "List Backplane's custom skills, built-in bundled skills, and discovered filesystem/project skills for this thread.", json!({}), &[]),
-        schema("skill_add", "Register a custom skill across all Backplane providers (Claude, Codex, Antigravity, Grok, Muse, OpenCode, Pi, OMP) from markdown content, a local path, or a git repo. Markdown-only skills apply at once; skills with executable scripts wait for one-tap confirmation unless the project allows it.", add, &[]),
-        schema("skill_update", "Update a custom skill (enable/disable, scope by provider/project/bot/model, edit SKILL.md or files), or toggle a built-in bundled skill's enabled state.", upd, &["id"]),
-        schema("skill_remove", "Remove a registered custom skill and its hub-managed folder.", json!({"id": st("the custom skill id")}), &["id"]),
-    ]
+        vec![
+            schema("skill_list", "List Backplane's custom skills, built-in bundled skills, and discovered filesystem/project skills for this thread.", json!({}), &[]),
+            schema("skill_add", "Register a custom skill across all Backplane providers (Claude, Codex, Antigravity, Grok, Muse, OpenCode, Pi, OMP) from markdown content, a local path, or a git repo. Markdown-only skills apply at once; skills with executable scripts wait for one-tap confirmation unless the project allows it.", add, &[]),
+            schema("skill_update", "Update a custom skill (enable/disable, scope by provider/project/bot/model, edit SKILL.md or files), or toggle a built-in bundled skill's enabled state.", upd, &["id"]),
+            schema("skill_remove", "Remove a registered custom skill and its hub-managed folder.", json!({"id": st("the custom skill id")}), &["id"]),
+        ]
+    }).clone()
 }
 
 impl ToolSet for SkillTools {

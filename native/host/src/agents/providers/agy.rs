@@ -82,12 +82,19 @@ exit $r\n".into()
 pub fn write_runner(root: &str) -> std::io::Result<()> {
     use crate::plat::fs::PermissionsExt;
     std::fs::create_dir_all(root)?;
-    // Windows refuses to open a file in the instant a rename replaces it: a runner already whole is left as it is, so a turn starting meanwhile can always read it
-    if cfg!(windows) && std::fs::read_to_string(format!("{root}/agy.sh")).map_or(false, |t| t == run_sh()) { return Ok(()) }
+    let dst = format!("{root}/agy.sh");
+    let want = run_sh();
+    // Skip rewriting when agy.sh already matches on disk (avoids racing concurrent turn spawns on Windows and unnecessary temp+rename churn on Unix)
+    if let Ok(meta) = std::fs::metadata(&dst) {
+        let exec_ok = cfg!(windows) || (meta.permissions().mode() & 0o111 == 0o111);
+        if exec_ok && meta.len() == want.len() as u64 && std::fs::read_to_string(&dst).map_or(false, |t| t == want) {
+            return Ok(());
+        }
+    }
     // a name of its own per call: two turns starting together never write the same file (pid + a counter, as pi.rs's write_atomic)
     static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let tmp = format!("{root}/agy.sh.{}.{}", std::process::id(), N.fetch_add(1, std::sync::atomic::Ordering::Relaxed)); std::fs::write(&tmp, run_sh())?;
-    std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755))?; crate::plat::fs::rename(&tmp, format!("{root}/agy.sh"))
+    let tmp = format!("{root}/agy.sh.{}.{}", std::process::id(), N.fetch_add(1, std::sync::atomic::Ordering::Relaxed)); std::fs::write(&tmp, &want)?;
+    std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755))?; crate::plat::fs::rename(&tmp, dst)
 }
 
 // ---- Methods and accounts ----

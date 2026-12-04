@@ -72,10 +72,16 @@ pub fn tool_summary(name: &str, input: &Value) -> String {
 fn weigh(q: &[u64; 4]) -> f64 { q[0] as f64 + q[1] as f64 * 0.1 + q[2] as f64 * 1.25 + q[3] as f64 * 5.0 }
 /// A model's cost per input token's worth in this session (`turn.models`: "name|in|out|cacheRead|cacheWrite|cost|..." lines), once a result priced it.
 fn rate(models: &str, model: &str) -> Option<f64> {
-    if model.is_empty() { return None }
-    models.split('\n').find_map(|l| { let p: Vec<&str> = l.split('|').collect(); let g = |i: usize| p.get(i).map_or(0, |x| num(x));
-        let w = weigh(&[g(1), g(3), g(4), g(2)]);
-        (p.first().map_or(false, |name| *name == model || name.starts_with(&format!("{model}["))) && w > 0. && g(5) > 0).then(|| g(5) as f64 / w) })
+    if model.is_empty() || models.is_empty() { return None }
+    models.split('\n').find_map(|l| {
+        let mut it = l.split('|');
+        let name = it.next()?;
+        if !(name == model || name.strip_prefix(model).is_some_and(|r| r.starts_with('['))) { return None }
+        let mut g = || it.next().map_or(0, num);
+        let (i, o, cr, cw, cost) = (g(), g(), g(), g(), g());
+        let w = weigh(&[i, cr, cw, o]);
+        (w > 0. && cost > 0).then(|| cost as f64 / w)
+    })
 }
 
 /// Claude.uid: a line's uuid adds its first 8 characters to a block's id.
@@ -129,7 +135,16 @@ impl Cx {
         let p = [n(u, "input_tokens"), n(u, "cache_read_input_tokens"), n(u, "cache_creation_input_tokens"), n(u, "output_tokens")];
         match self.live.iter_mut().find(|x| x.0 == id) { Some(x) => { x.1 = p; x.2 = s(m, "model").to_string() } None => self.live.push((id.to_string(), p, s(m, "model").to_string())) }
         let (mut t, mut cost, mut priced) = ([0u64; 4], 0f64, true);
-        for (_, q, mo) in &self.live { for i in 0..4 { t[i] += q[i] } match rate(&self.models, mo) { Some(r) => cost += weigh(q) * r, None => priced = false } }
+        let mut last_mo: Option<(&str, Option<f64>)> = None;
+        for (_, q, mo) in &self.live {
+            for i in 0..4 { t[i] += q[i] }
+            if !priced { continue }
+            let r = match last_mo {
+                Some((m_prev, r_prev)) if m_prev == mo.as_str() => r_prev,
+                _ => { let r = rate(&self.models, mo); last_mo = Some((mo.as_str(), r)); r }
+            };
+            match r { Some(r) => cost += weigh(q) * r, None => priced = false }
+        }
         let v = format!("{}/{}/{}/{}/{}", t[0], t[1], t[2], t[3], if priced { (cost as u64).to_string() } else { String::new() });
         if v != self.live_v { self.live_v = v.clone(); out.push(setting(format!("turn.live.{}", self.thread), v, at)) }
     }
@@ -322,17 +337,20 @@ impl Cx {
     /// AllowanceStream.changes: passive readings of the plan windows, never zero when missing
     fn allowance(&mut self, o: &Value, at: u64, out: &mut Vec<Value>) {
         if !self.default_account { return }
-        let w = o.get("rate_limit_info").and_then(|r| r.get("unifiedWindows")).cloned().unwrap_or(Value::Null); let mut ws: Vec<Value> = vec![];
+        let Some(w) = o.get("rate_limit_info").and_then(|r| r.get("unifiedWindows")) else { return };
+        let mut ws: Vec<Value> = Vec::with_capacity(4);
         for (key, name, scope, minutes) in [("five_hour", "5 h", "shared", 300u64), ("seven_day", "7 d", "shared", 10080), ("seven_day_opus", "7 d · Opus", "opus", 10080), ("seven_day_sonnet", "7 d · Sonnet", "sonnet", 10080)] {
             let Some(win) = w.get(key) else { continue };
-            let used: f32 = match win.get("utilization") { Some(Value::Number(x)) => x.to_string().parse().unwrap_or(-1.0), _ => -1.0 };
+            let used: f32 = match win.get("utilization") { Some(Value::Number(x)) => x.as_f64().map_or(-1.0, |v| v as f32), _ => -1.0 };
             let resets = win.get("resetsAt").cloned().unwrap_or(Value::Null);
             ws.push(if (0.0..=1.0).contains(&used) { json!({"name":name,"scope":scope,"shared":true,"duration_minutes":minutes,"used_permille":(used * 1000.0).ceil() as u64,"reported_utilization":win["utilization"],"resets_at":resets}) }
                     else { json!({"name":name,"scope":scope,"shared":true,"duration_minutes":minutes,"used_permille":Value::Null,"resets_at":resets}) });
         }
-        let old: Value = serde_json::from_str(&self.allowance).unwrap_or(Value::Null); let old_at = n(&old, "at");
-        let different = Value::Array(ws.clone()).to_string() != old.get("windows").cloned().unwrap_or(Value::Null).to_string();
-        if !ws.is_empty() && (different || old_at == 0 || at < old_at || at - old_at >= 60) {
+        if ws.is_empty() { return }
+        let old: Value = if self.allowance.is_empty() { Value::Null } else { serde_json::from_str(&self.allowance).unwrap_or(Value::Null) };
+        let old_at = n(&old, "at");
+        let different = old.get("windows").and_then(Value::as_array).map_or(true, |ow| ow != &ws);
+        if different || old_at == 0 || at < old_at || at - old_at >= 60 {
             let snap = json!({"provider":"claude","source":"Claude stream","auth":"unknown","state":"ok","at":at,"windows":ws}).to_string();
             self.allowance = snap.clone(); out.push(setting("allowance.claude".into(), snap, at));
         }
@@ -452,20 +470,38 @@ pub fn wake_text(lifecycle: bool, rows: &[String], o: &Value) -> String {
 /// Delta.merge: within one read's lines a run of the main agent's text deltas to one block becomes one line,
 /// every other line stays in its place. Returns the lines out. Text is never lost or reordered.
 pub fn merge(lines: Vec<String>) -> Vec<String> {
+    if lines.len() <= 1 { return lines }
     let mut out: Vec<String> = Vec::with_capacity(lines.len());
-    let mut run: Option<(String, Vec<String>)> = None; // block index, texts
-    let flush = |run: &mut Option<(String, Vec<String>)>, out: &mut Vec<String>| {
-        if let Some((_, ts)) = run.take() { out.push(json!({"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":ts.concat()}}}).to_string()) }
+    // (block index, first raw line if count == 1, accumulated text)
+    let mut run: Option<(String, Option<String>, String)> = None;
+    let flush = |run: &mut Option<(String, Option<String>, String)>, out: &mut Vec<String>| {
+        if let Some((_, first_raw, text)) = run.take() {
+            if let Some(raw) = first_raw {
+                out.push(raw);
+            } else {
+                out.push(json!({"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":text}}}).to_string());
+            }
+        }
     };
     for l in lines {
-        let delta = if l.starts_with("{\"type\":\"stream_event\"") { serde_json::from_str::<Value>(&l).ok().and_then(|o| {
-            let ev = o.get("event")?; let d = ev.get("delta")?;
-            (s(&o, "parent_tool_use_id").is_empty() && s(ev, "type") == "content_block_delta" && s(d, "type") == "text_delta").then(|| (ev.get("index").map(|i| i.to_string()).unwrap_or_default(), s(d, "text").to_string()))
-        }) } else { None };
+        let delta = if l.starts_with("{\"type\":\"stream_event\"") && l.contains("\"text_delta\"") {
+            serde_json::from_str::<Value>(&l).ok().and_then(|o| {
+                let ev = o.get("event")?; let d = ev.get("delta")?;
+                (s(&o, "parent_tool_use_id").is_empty() && s(ev, "type") == "content_block_delta" && s(d, "type") == "text_delta")
+                    .then(|| (ev.get("index").map(|i| i.to_string()).unwrap_or_default(), s(d, "text").to_string()))
+            })
+        } else { None };
         match delta {
             Some((k, t)) => {
-                let same = matches!(&run, Some((rk, _)) if *rk == k);
-                if same { if let Some((_, ts)) = run.as_mut() { ts.push(t) } } else { flush(&mut run, &mut out); run = Some((k, vec![t])) }
+                if matches!(&run, Some((rk, _, _)) if *rk == k) {
+                    if let Some((_, first_raw, text)) = run.as_mut() {
+                        *first_raw = None;
+                        text.push_str(&t);
+                    }
+                } else {
+                    flush(&mut run, &mut out);
+                    run = Some((k, Some(l), t));
+                }
             }
             None => { flush(&mut run, &mut out); out.push(l) }
         }

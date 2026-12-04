@@ -63,6 +63,7 @@ struct Inner {
     read: File,
     w: std::sync::Mutex<W>,
     idx: std::sync::RwLock<Vec<(u64, u32)>>,
+    has_held: std::sync::atomic::AtomicBool,
     held: std::sync::RwLock<std::collections::HashSet<usize>>,
     rows: std::sync::Mutex<RowCache>,
     att: std::sync::Mutex<AttachCache>,
@@ -161,8 +162,9 @@ impl Store {
         let file = OpenOptions::new().create(true).read(true).append(true).open(path).with_context(|| format!("append {}", path.display()))?;
         let read = File::open(path)?;
         let held = held_lines(path);
-        if !held.is_empty() { eprintln!("store: {} log line(s) are quarantined (see quarantine/ in the home)", held.len()); }
-        Ok(Store { inner: std::sync::Arc::new(Inner { path: path.to_path_buf(), read, w: std::sync::Mutex::new(W { file, size, torn: torn_bytes > 0 }), idx: std::sync::RwLock::new(idx), held: std::sync::RwLock::new(held), rows: Default::default(), att: Default::default() }), torn_bytes, bad })
+        let has_held = !held.is_empty();
+        if has_held { eprintln!("store: {} log line(s) are quarantined (see quarantine/ in the home)", held.len()); }
+        Ok(Store { inner: std::sync::Arc::new(Inner { path: path.to_path_buf(), read, w: std::sync::Mutex::new(W { file, size, torn: torn_bytes > 0 }), idx: std::sync::RwLock::new(idx), has_held: std::sync::atomic::AtomicBool::new(has_held), held: std::sync::RwLock::new(held), rows: Default::default(), att: Default::default() }), torn_bytes, bad })
     }
     /// Run a fold over line `at` (0-based). A line that panics its fold is quarantined and the fold goes on: one bad record must not stop every start from here on, and this holds for
     /// every fold of the log, whichever thread it is on.
@@ -174,6 +176,7 @@ impl Store {
     /// From now on this line reads as `QUARANTINED`, here and in every later start. A copy of it goes to `quarantine/lines.jsonl`; the log keeps the original.
     pub fn quarantine(&self, at: usize, line: &str) {
         if !self.inner.held.write().unwrap_or_else(|e| e.into_inner()).insert(at) { return }
+        self.inner.has_held.store(true, std::sync::atomic::Ordering::Release);
         if let Ok(mut rc) = self.inner.rows.lock() { rc.evict((at + 1) as u32); }
         if let Ok(mut ac) = self.inner.att.lock() { ac.evict(at); }
         eprintln!("store: line {} of the log broke a fold: quarantined, the fold goes on", at + 1);
@@ -182,7 +185,11 @@ impl Store {
         if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(q.join("lines.jsonl")) { let _ = writeln!(f, "{}", serde_json::json!({"line": at + 1, "text": line})); }
         if let Some(f) = ON_QUARANTINE.get() { f(at + 1) }
     }
-    fn is_held(&self, i: usize) -> bool { let h = self.inner.held.read().unwrap_or_else(|e| e.into_inner()); !h.is_empty() && h.contains(&i) }
+    fn is_held(&self, i: usize) -> bool {
+        if !self.inner.has_held.load(std::sync::atomic::Ordering::Acquire) { return false }
+        let h = self.inner.held.read().unwrap_or_else(|e| e.into_inner());
+        !h.is_empty() && h.contains(&i)
+    }
 
     fn index_path(log: &Path) -> PathBuf { crate::ckpt::dir(log).join("index.bin") }
     /// The saved index, when it is the index of this log's first bytes: its head and the bytes it ended on hash as they did, and the log is not shorter.
@@ -242,10 +249,11 @@ impl Store {
         let mut spans: Vec<(usize, u64, u32)> = Vec::with_capacity(lines.len());
         {
             let idx = self.inner.idx.read().unwrap();
-            let held = self.inner.held.read().unwrap_or_else(|e| e.into_inner());
+            let held = self.inner.has_held.load(std::sync::atomic::Ordering::Acquire)
+                .then(|| self.inner.held.read().unwrap_or_else(|e| e.into_inner()));
             for (pos, &i) in lines.iter().enumerate() {
                 let &(off, len) = idx.get(i).ok_or_else(|| anyhow::anyhow!("no line {i}"))?;
-                if !held.is_empty() && held.contains(&i) {
+                if held.as_ref().map_or(false, |h| h.contains(&i)) {
                     out[pos] = QUARANTINED.to_string();
                 } else {
                     spans.push((pos, off, len));
@@ -300,7 +308,9 @@ impl Store {
         let spans: Vec<(u64, u32)> = { let idx = self.inner.idx.read().unwrap(); let b = b.min(idx.len()); if a >= b { return Ok(vec![]) } idx[a..b].to_vec() };
         let (start, last) = (spans[0].0, *spans.last().unwrap());
         let mut buf = vec![0u8; (last.0 + last.1 as u64 - start) as usize]; self.inner.read.read_exact_at(&mut buf, start)?;
-        Ok(spans.iter().enumerate().map(|(k, (off, len))| if self.is_held(a + k) { QUARANTINED.to_string() } else { clean(&String::from_utf8_lossy(&buf[(off - start) as usize..(off - start) as usize + *len as usize])).into_owned() }).collect())
+        let held = self.inner.has_held.load(std::sync::atomic::Ordering::Acquire)
+            .then(|| self.inner.held.read().unwrap_or_else(|e| e.into_inner()));
+        Ok(spans.iter().enumerate().map(|(k, (off, len))| if held.as_ref().map_or(false, |h| h.contains(&(a + k))) { QUARANTINED.to_string() } else { clean(&String::from_utf8_lossy(&buf[(off - start) as usize..(off - start) as usize + *len as usize])).into_owned() }).collect())
     }
     pub fn all(&self) -> Vec<String> { self.range(0, self.len()).unwrap_or_default() }
     /// Durable before it returns; blocking (an fsync): call it from a blocking thread. Returns the index of the

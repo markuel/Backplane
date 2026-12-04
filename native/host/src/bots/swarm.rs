@@ -259,20 +259,35 @@ impl Bots {
         let key = (room.to_string(), th.to_string());
         self.swarm.due.lock().unwrap().remove(&key);
         let member = format!("{THREAD}{th}");
-        let (r, posts, hk) = { let w = self.world().await;
-            let Some(r) = w.room(room).cloned() else { return }; if !r.members.contains(&member) || r.ended() { return }
-            let hk = format!("room.heard.{room}.{member}"); let heard = w.setting(&hk, "");
-            let lines = w.room_lines.get(room).cloned().unwrap_or_default(); let mut out: Vec<Value> = vec![];
-            for l in lines.iter().rev().take(200) { let Ok(raw) = self.hub.store.get(l - 1) else { continue }; let Ok(e) = serde_json::from_str::<Value>(&raw) else { continue };
-                if !heard.is_empty() && gs(&e, "id") == heard { break } out.push(e) }
-            out.reverse();
-            // a member that joined later hears what came after it joined (the board before is its room_read)
-            if heard.is_empty() { let joined = w.setting(&format!("room.joined.{room}.{member}"), ""); if let Some(i) = out.iter().position(|e| gs(e, "id") == joined) { out.drain(..=i); } }
-            let mut posts: Vec<Value> = out.into_iter().filter(|e| gs(e, "thread") != th && gs(e, "held").is_empty()).collect();
-            // what a resume released: the posts held while it was paused, before the new ones
-            let rel: Vec<Value> = self.swarm.released.lock().unwrap().remove(&key).unwrap_or_default().into_iter().filter(|e| gs(e, "thread") != th && !posts.iter().any(|p| p["id"] == e["id"])).collect();
-            if !rel.is_empty() { posts.splice(0..0, rel); }
-            (r, posts, hk) };
+        let (r, hk, heard, joined, idxs) = {
+            let w = self.world().await;
+            let Some(r) = w.room(room).cloned() else { return };
+            if !r.members.contains(&member) || r.ended() { return }
+            let hk = format!("room.heard.{room}.{member}");
+            let heard = w.setting(&hk, "");
+            let joined = if heard.is_empty() { w.setting(&format!("room.joined.{room}.{member}"), "") } else { String::new() };
+            let idxs: Vec<usize> = w.room_lines.get(room).map(|ls| ls.iter().rev().take(200).filter_map(|&l| l.checked_sub(1)).collect()).unwrap_or_default();
+            (r, hk, heard, joined, idxs)
+        };
+        let mut out: Vec<Value> = vec![];
+        let mut hit = false;
+        let first_n = idxs.len().min(16);
+        for chunk in [&idxs[..first_n], &idxs[first_n..]] {
+            if chunk.is_empty() || hit { break }
+            let Ok(raws) = self.hub.store.get_many(chunk) else { continue };
+            for raw in raws {
+                let Ok(e) = serde_json::from_str::<Value>(&raw) else { continue };
+                if !heard.is_empty() && gs(&e, "id") == heard { hit = true; break }
+                out.push(e);
+            }
+        }
+        out.reverse();
+        // a member that joined later hears what came after it joined (the board before is its room_read)
+        if heard.is_empty() && !joined.is_empty() { if let Some(i) = out.iter().position(|e| gs(e, "id") == joined) { out.drain(..=i); } }
+        let mut posts: Vec<Value> = out.into_iter().filter(|e| gs(e, "thread") != th && gs(e, "held").is_empty()).collect();
+        // what a resume released: the posts held while it was paused, before the new ones
+        let rel: Vec<Value> = self.swarm.released.lock().unwrap().remove(&key).unwrap_or_default().into_iter().filter(|e| gs(e, "thread") != th && !posts.iter().any(|p| p["id"] == e["id"])).collect();
+        if !rel.is_empty() { posts.splice(0..0, rel); }
         if posts.is_empty() { return }
         let back = |me: &Self| { let rel: Vec<Value> = posts.iter().filter(|p| !gs(p, "held").is_empty()).cloned().collect(); if !rel.is_empty() { me.swarm.released.lock().unwrap().entry(key.clone()).or_default().splice(0..0, rel); } };
         // the newest post it heard now (a released one is older than its mark: the mark stays where it is)
@@ -629,8 +644,17 @@ impl Bots {
             (r.clone(), members, w.room_lines.get(room).cloned().unwrap_or_default(), claims(&w, room), nr, pr) };
         let used = self.world().await.room_used.get(room).copied().unwrap_or_default();
         let mut posts: Vec<Value> = vec![];
-        for l in lines.iter().rev() { let Ok(raw) = self.hub.store.get(l - 1) else { continue }; let Ok(e) = serde_json::from_str::<Value>(&raw) else { continue };
-            if !since.is_empty() && gs(&e, "id") == since { break } posts.push(e); if posts.len() >= limit { break } }
+        let idxs: Vec<usize> = lines.iter().rev().filter_map(|&l| l.checked_sub(1)).collect();
+        let step = limit.clamp(1, 200);
+        'chunks: for chunk in idxs.chunks(step) {
+            let Ok(raws) = self.hub.store.get_many(chunk) else { continue };
+            for raw in raws {
+                let Ok(e) = serde_json::from_str::<Value>(&raw) else { continue };
+                if !since.is_empty() && gs(&e, "id") == since { break 'chunks }
+                posts.push(e);
+                if posts.len() >= limit { break 'chunks }
+            }
+        }
         posts.reverse();
         let color: HashMap<String, String> = members.iter().map(|(m, _, meta)| (m.clone(), meta["color"].as_str().unwrap_or("").to_string())).collect();
         let mut ms = vec![];
@@ -692,7 +716,8 @@ fn thread_room<'a>(w: &'a World, thread: &str, room: &str) -> Option<&'a Room> {
 
 /// The tool definitions: swarm_create and swarm_control for every thread; room_post and room_read (tools.json's, extended) for a member thread.
 pub fn defs() -> Vec<Value> {
-    serde_json::from_value(json!([
+    static DEFS: std::sync::OnceLock<Vec<Value>> = std::sync::OnceLock::new();
+    DEFS.get_or_init(|| serde_json::from_value(json!([
         {"name":"swarm_create","description":"Start a swarm: a group of peer threads (any providers and models) that work on one goal together with no lead, talking on one shared board (a permanent room the person sees). Each member starts with a brief that says it is one of N equals, to post ideas, critiques and claims on the board, build on the others' and claim work before doing it. Members' turns are woken by new posts, batched; guards pause the swarm when it loops, chatters without progress, goes idle or uses up its budget. You hear when it pauses or ends: any member or the person posts a synthesis, which is reported to you. Only when the person asks for a swarm, or several minds on one problem clearly help.","inputSchema":{"type":"object","properties":{
             "project":{"type":"string","description":"The project's name or id (default: this thread's; bots must give one)."},
             "topic":{"type":"string","description":"The swarm's name, a few words."},
@@ -706,9 +731,12 @@ pub fn defs() -> Vec<Value> {
             "thread":{"type":"string","description":"remove, retry, move, signin: the member's thread (remove also takes member: its name). raise: the budget part that ran out half again, then resume; move: a Claude member takes a failed member's part."},
             "member":{"description":"add: {provider, model?, role?, account?}; remove: the member's name."},
             "budget":{"type":"object","properties":{"posts":{"type":"number"},"turns":{"type":"number"},"tokens":{"type":"number"}}}},"required":["room","action"]}}
-    ])).unwrap()
+    ])).unwrap()).clone()
 }
-pub fn room_defs() -> Vec<Value> { super::tools::defs().into_iter().filter(|d| matches!(d["name"].as_str(), Some("room_post") | Some("room_read"))).collect() }
+pub fn room_defs() -> Vec<Value> {
+    static DEFS: std::sync::OnceLock<Vec<Value>> = std::sync::OnceLock::new();
+    DEFS.get_or_init(|| super::tools::defs().into_iter().filter(|d| matches!(d["name"].as_str(), Some("room_post") | Some("room_read"))).collect()).clone()
+}
 
 // ---- the clients' requests ----
 struct SwarmRpc(Arc<Bots>);

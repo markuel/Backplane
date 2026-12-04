@@ -29,7 +29,10 @@ fn gb(a: &Value, k: &str, d: bool) -> bool { a.get(k).and_then(Value::as_bool).u
 fn gn(a: &Value, k: &str, d: usize) -> usize { match a.get(k) { Some(Value::Number(n)) => n.as_u64().map_or(d, |x| x as usize), _ => d } }
 
 /// The tool definitions an agent is shown in a bot's thread: the JS hub's own, in its order.
-pub fn defs() -> Vec<Value> { serde_json::from_str(TOOLS_JSON).unwrap_or_default() }
+pub fn defs() -> Vec<Value> {
+    static DEFS: std::sync::OnceLock<Vec<Value>> = std::sync::OnceLock::new();
+    DEFS.get_or_init(|| serde_json::from_str(TOOLS_JSON).unwrap_or_default()).clone()
+}
 pub fn owns(name: &str) -> bool { NAMES.contains(&name) || super::ledger::NAMES.contains(&name) }
 
 /// Words.of: runs of letters and digits, lower case, three or more long (Mem.score counts a repeated word each time)
@@ -157,9 +160,17 @@ impl Bots {
                 // a closed exchange is still read by its id (kept for history)
                 let id = find_room(&w, room, &b.id).or_else(|| w.rooms.get(room).filter(|r| !r.deleted && !r.id.starts_with("dm:"))).map(|r| r.id.clone()).unwrap_or_else(|| dm(&b.name, &w.named(room).map_or(room.to_string(), |o| o.name.clone())));
                 let lines = w.room_lines.get(&id).cloned().unwrap_or_default();
-                let take: Vec<usize> = lines.iter().rev().take(n).rev().copied().collect();
-                let mut out = vec![];
-                for l in take { if let Ok(raw) = self.hub.store.get(l - 1) { if let Ok(e) = serde_json::from_str::<Value>(&raw) { { let mut x = json!({"from":e["from"],"text":e["text"],"at":e["at"]}); for k in ["tags", "reply", "held"] { if e.get(k).map_or(false, |v| !v.is_null()) { x[k] = e[k].clone() } } out.push(x) } } } }
+                let take: Vec<usize> = lines.iter().rev().take(n).rev().filter_map(|&l| l.checked_sub(1)).collect();
+                let mut out = Vec::with_capacity(take.len());
+                if let Ok(raws) = self.hub.store.get_many(&take) {
+                    for raw in raws {
+                        if let Ok(e) = serde_json::from_str::<Value>(&raw) {
+                            let mut x = json!({"from":e["from"],"text":e["text"],"at":e["at"]});
+                            for k in ["tags", "reply", "held"] { if e.get(k).map_or(false, |v| !v.is_null()) { x[k] = e[k].clone() } }
+                            out.push(x);
+                        }
+                    }
+                }
                 (true, Value::Array(out))
             }
             "memory_save" => {
@@ -401,7 +412,7 @@ impl Bots {
         if text.is_empty() { return fail("Say what the person should know.") }
         // Push.gate: the only source a bot can hold, and it is the uberbot's; a repeat is refused against the told records before anything is recorded
         let source = crate::push::Source::notify(w, &b.id);
-        if crate::push::repeat(reason, &self.told_all().await, now, text) { return fail("Not sent: the person was already told this in the last day. told_check shows when.") }
+        if crate::push::repeat(reason, &super::ledger::told_all_in(w), now, text) { return fail("Not sent: the person was already told this in the last day. told_check shows when.") }
         if !link.is_empty() && !self.hub.model().await.threads.contains_key(link) { return fail("Not sent: no such thread to link to.") }
         if !ask.is_empty() && crate::data::ask_thread(&self.hub, ask).filter(|t| link.is_empty() || t == link).is_none() { return fail("Not sent: no such open approval on that thread.") }
         let th = &b.thread; let ((trigger, start), pid) = self.turn_of(th).await;
