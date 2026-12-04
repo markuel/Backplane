@@ -286,7 +286,7 @@ impl Store {
             DecodedFrame::Skip => Ok(()),
             DecodedFrame::Undecodable => {
                 /* i18n-ok: kept in English in the frame; viewer.rs draws it through trs */ self.fail(String::new(), String::new(), "The plot from the hub could not be read. Reopen the view to load it again.", Some(true));
-                Err("undecodable plot frame")
+                Err("undecodable plot frame") // i18n-ok: internal decode error
             }
             DecodedFrame::None { key, fam, why, retryable } => {
                 self.fail(key, fam, &why, retryable);
@@ -304,11 +304,11 @@ impl Store {
                         DecodedChunkRef::Ready(ch) => cs.push(ch),
                         DecodedChunkRef::MissingHash => {
                             /* i18n-ok: kept in English in the frame; viewer.rs draws it through trs */ self.fail(key, fam, "Invalid geometry reference. Retry to reload this view.", Some(true));
-                            return Err("missing cached chunk hash");
+                            return Err("missing cached chunk hash"); // i18n-ok: internal decode error
                         }
                         DecodedChunkRef::Held(_) | DecodedChunkRef::Invalid => {
                             /* i18n-ok: kept in English in the frame; viewer.rs draws it through trs */ self.fail(key, fam, "Invalid geometry reference. Retry to reload this view.", Some(true));
-                            return Err("invalid geometry reference");
+                            return Err("invalid geometry reference"); // i18n-ok: internal decode error
                         }
                     }
                 }

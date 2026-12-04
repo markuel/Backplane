@@ -205,8 +205,7 @@ impl Mcp {
                             let cl = r.headers.iter().find(|h| h.name.eq_ignore_ascii_case("content-length")).and_then(|h| std::str::from_utf8(h.value).ok()).and_then(|v| v.trim().parse::<usize>().ok()).unwrap_or(0);
                             let bearer = r.headers.iter().find(|h| h.name.eq_ignore_ascii_case("authorization")).and_then(|h| std::str::from_utf8(h.value).ok()).and_then(bearer_of).unwrap_or_default();
                             let conn_hdr = r.headers.iter().find(|h| h.name.eq_ignore_ascii_case("connection")).and_then(|h| std::str::from_utf8(h.value).ok()).unwrap_or("");
-                            let http11 = r.version == Some(1);
-                            let ka = if http11 { !conn_hdr.eq_ignore_ascii_case("close") } else { conn_hdr.eq_ignore_ascii_case("keep-alive") };
+                            let ka = conn_hdr.split(',').any(|t| t.trim().eq_ignore_ascii_case("keep-alive"));
                             break (l, r.method.unwrap_or("").to_string(), r.path.unwrap_or("").to_string(), cl, bearer, ka)
                         }
                         Ok(_) => {}

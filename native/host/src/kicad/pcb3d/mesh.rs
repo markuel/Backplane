@@ -220,9 +220,7 @@ fn layers_now(b: &Board) -> Vec<Layer> {
             }
             K::Copper(side) => {
                 let top = side == Side::Top;
-                // board_rings already has drill_rings subtracted, so intersecting copper_rings directly with board_rings
-                // removes drills and clips off-board pads in one boolean pass instead of two.
-                let cu_s = geom::intersect(&copper_rings(b, side), &board_rings);
+                let cu_s = geom::intersect(&geom::flat(&copper_shapes(b, side, &drill_rings)), &board_rings);
                 let op = if top { &open_top } else { &open_bot };
                 let (zc, zf) = if top { (t + cu, t + cu + WIRE) } else { (-cu, -cu - WIRE) };
                 let (a, f) = rayon::join(
