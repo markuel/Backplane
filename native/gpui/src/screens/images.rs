@@ -80,7 +80,7 @@ fn png_dims_stub(w: u32, h: u32) -> Vec<u8> {
     let mut out = Vec::with_capacity(29);
     out.extend_from_slice(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]);
     out.extend_from_slice(&13u32.to_be_bytes());
-    out.extend_from_slice(b"IHDR");
+    out.extend_from_slice(&[b'I', b'H', b'D', b'R']);
     out.extend_from_slice(&w.to_be_bytes());
     out.extend_from_slice(&h.to_be_bytes());
     out.extend_from_slice(&[8, 6, 0, 0, 0]);
