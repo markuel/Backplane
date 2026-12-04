@@ -388,14 +388,30 @@ fn library_free(report: &mut Value, src: &str) {
 /// `touched` (nets and references the edit worked on; empty: everything) keeps a finding on something else out of `new`: a refill or the first
 /// save of a file moves findings about on a large board (a pour's island elsewhere, a library warning), and those are `elsewhere`: their count and the first three.
 pub fn check_delta(before: &Value, after: &Value, touched: &[String]) -> Value {
-    let (mut was, now) = (findings(before).iter().map(|f| finding_key(f)).collect::<Vec<_>>(), findings(after)); let left = now.len(); let (mut new, mut elsewhere) = (vec![], vec![]);
+    let mut was_counts: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    let mut was_total = 0usize;
+    for f in findings(before) {
+        *was_counts.entry(finding_key(&f)).or_insert(0) += 1;
+        was_total += 1;
+    }
+    let now = findings(after); let left = now.len(); let (mut new, mut elsewhere) = (vec![], vec![]);
     let on = |f: &str| touched.is_empty() || touched.iter().any(|t| f.contains(&format!("[{t}]")) || f.split(|c: char| !(c.is_alphanumeric() || c == '#' || c == '_')).any(|w| w == t));
-    for f in now { match was.iter().position(|w| *w == finding_key(&f)) { Some(i) => { was.swap_remove(i); } None if on(&f) => new.push(f), None => elsewhere.push(f) } }
+    for f in now {
+        let k = finding_key(&f);
+        if let Some(cnt) = was_counts.get_mut(&k).filter(|c| **c > 0) {
+            *cnt -= 1;
+            was_total -= 1;
+        } else if on(&f) {
+            new.push(f);
+        } else {
+            elsewhere.push(f);
+        }
+    }
     let by = if after["sheets"].is_array() { "KiCad's ERC of the saved schematic" } else { "KiCad's DRC of the saved board, schematic parity included" };
     let mut o = json!({"by": by, "new": new.iter().take(12).collect::<Vec<_>>(), "left": left});
     if new.len() > 12 { o["more"] = json!(new.len() - 12) }
     if !elsewhere.is_empty() { o["elsewhere"] = json!({"count": elsewhere.len(), "first": elsewhere.iter().take(3).collect::<Vec<_>>(), "note": "on items this edit did not work on: a refill or the file's first save moves such findings about; they are this edit's only if its copper cut a pour there"}) }
-    if !was.is_empty() { o["gone"] = json!(was.len()) }
+    if was_total > 0 { o["gone"] = json!(was_total) }
     o
 }
 
@@ -1211,10 +1227,9 @@ fn shrink_value(v: &mut Value, max_arr: usize, max_str: usize, max_obj_chars: us
                             *s = clip_str(s, max_str);
                         }
                         Value::Object(sub) => {
-                            let slen = serde_json::to_string(sub).map(|s| s.len()).unwrap_or(0);
-                            if max_obj_chars > 0 && slen > max_obj_chars && sub.len() > max_arr {
+                            if max_obj_chars > 0 && sub.len() > max_arr && json_len_exceeds(sub, max_obj_chars) {
                                 let orig = sub.len();
-                                let keep: Vec<String> = sub.keys().take(max_arr).cloned().collect();
+                                let keep: std::collections::HashSet<String> = sub.keys().take(max_arr).cloned().collect();
                                 sub.retain(|sk, _| keep.contains(sk));
                                 for x in sub.values_mut() { shrink_value(x, max_arr, max_str, max_obj_chars); }
                                 extra.push((format!("{k}_total"), json!(orig)));
@@ -1234,10 +1249,25 @@ fn shrink_value(v: &mut Value, max_arr: usize, max_str: usize, max_obj_chars: us
     }
 }
 
+/// Zero-allocation check for whether `serde_json::to_string(v).len() > limit`, short-circuiting as soon as `limit` is passed.
+fn json_len_exceeds<T: serde::Serialize + ?Sized>(v: &T, limit: usize) -> bool {
+    struct CapSink { n: usize, limit: usize }
+    impl std::io::Write for CapSink {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.n = self.n.saturating_add(buf.len());
+            if self.n > self.limit { Err(std::io::Error::new(std::io::ErrorKind::Other, "cap")) } else { Ok(buf.len()) }
+        }
+        fn flush(&mut self) -> std::io::Result<()> { Ok(()) }
+    }
+    let mut sink = CapSink { n: 0, limit };
+    serde_json::to_writer(&mut sink, v).is_err() && sink.n > limit
+}
+
 /// Cap the final `kicad_edit` JSON response so its serialized length never exceeds `max_chars`.
 /// When `spill_dir` is provided and truncation occurs, writes the full un-capped JSON to a temp file there
 /// and records its path in `full_report_path`.
 pub fn cap_response(out: &mut Value, max_chars: usize, spill_dir: Option<&std::path::Path>) {
+    if !json_len_exceeds(out, max_chars) { return }
     let raw_json = match serde_json::to_string(out) { Ok(s) => s, Err(_) => return };
     if raw_json.len() <= max_chars { return }
 
@@ -1261,7 +1291,7 @@ pub fn cap_response(out: &mut Value, max_chars: usize, spill_dir: Option<&std::p
         }
         if let Some(nets) = o.get_mut("nets") { shrink_value(nets, 8, 128, 1024); }
     }
-    if serde_json::to_string(out).map(|s| s.len()).unwrap_or(0) <= max_chars { return }
+    if !json_len_exceeds(out, max_chars) { return }
 
     // Pass 2: tighter compaction inside `results` and `nets`
     if let Some(o) = out.as_object_mut() {
@@ -1273,7 +1303,7 @@ pub fn cap_response(out: &mut Value, max_chars: usize, spill_dir: Option<&std::p
             *nets = json!({"truncated": count});
         }
     }
-    if serde_json::to_string(out).map(|s| s.len()).unwrap_or(0) <= max_chars { return }
+    if !json_len_exceeds(out, max_chars) { return }
 
     // Pass 3: cap `results` array itself (head + tail representative entries) until under `max_chars`
     if let Some(res) = out.get("results").and_then(Value::as_array).cloned() {
@@ -1298,20 +1328,20 @@ pub fn cap_response(out: &mut Value, max_chars: usize, spill_dir: Option<&std::p
                     co.insert("results_truncated".into(), json!(omitted));
                 }
             }
-            if serde_json::to_string(&candidate).map(|s| s.len()).unwrap_or(0) <= max_chars || keep == 0 {
+            if !json_len_exceeds(&candidate, max_chars) || keep == 0 {
                 *out = candidate;
                 break;
             }
             keep /= 2;
         }
     }
-    if serde_json::to_string(out).map(|s| s.len()).unwrap_or(0) <= max_chars { return }
+    if !json_len_exceeds(out, max_chars) { return }
 
     // Pass 4: extreme fallback if non-results fields (e.g. huge `person` or `check`) still push over `max_chars`
     if let Some(o) = out.as_object_mut() {
         for k in ["person", "schematic_lint", "check", "results"] {
             if let Some(v) = o.get_mut(k) { shrink_value(v, 2, 120, 256); }
-            if serde_json::to_string(o).map(|s| s.len()).unwrap_or(0) <= max_chars { break }
+            if !json_len_exceeds(o, max_chars) { break }
         }
     }
 }
@@ -1333,7 +1363,7 @@ pub fn full_type(ty: &str) -> String {
 
 // ---- the driver ------------------------------------------------------------------------------------------------------------
 
-struct Run<'a> { c: &'a dyn Call, path: String, doc: Value, board: bool, closed: bool, commit: Option<Value>, sheets: Option<Vec<(String, Value)>>, refill: Vec<Value>, wrote: bool, cache: std::collections::HashMap<String, Vec<(Value, Value)>>,
+struct Run<'a> { c: &'a dyn Call, path: String, doc: Value, board: bool, closed: bool, commit: Option<Value>, sheets: Option<Vec<(String, Value)>>, refill: Vec<Value>, wrote: bool, cache: std::collections::HashMap<String, std::sync::Arc<Vec<(Value, Value)>>>,
     /// The commit's name, the op (1-based) whose `find` ended a commit early, and each new symbol as KiCad itself places it (by its add entry's text).
     message: String, split: usize, templates: std::collections::HashMap<String, Value>,
     /// The root schematic's folder, the files of the sheets this call made (absolute), and whether the commit that ended early ended after
@@ -1451,8 +1481,8 @@ impl Run<'_> {
             .ok_or(format!("no sheet `{n}`: {}", all.iter().map(|(h, _)| h.as_str()).collect::<Vec<_>>().join(", ")))
     }
     /// Every raw item of a kind, with the sheet it is on (Null on a board; a symbol's own path).
-    async fn items(&mut self, kind: &str) -> Result<Vec<(Value, Value)>, String> {
-        if let Some(v) = self.cache.get(kind) { return Ok(v.clone()) }
+    async fn items(&mut self, kind: &str) -> Result<std::sync::Arc<Vec<(Value, Value)>>, String> {
+        if let Some(v) = self.cache.get(kind) { return Ok(std::sync::Arc::clone(v)) }
         let (types, board) = kind_types(kind).ok_or(format!("unknown kind `{kind}` ({KINDS})"))?;
         if board != self.board { return Err(format!("`{kind}` is a {} kind; this document is the {}", if board { "board" } else { "schematic" }, if self.board { "board" } else { "schematic" })) }
         let mut out = vec![];
@@ -1465,8 +1495,9 @@ impl Run<'_> {
                 for i in r["items"].as_array().into_iter().flatten() { out.push((i.clone(), p.clone())) }
             }
         }
-        self.cache.insert(kind.into(), out.clone());
-        Ok(out)
+        let arc = std::sync::Arc::new(out);
+        self.cache.insert(kind.into(), std::sync::Arc::clone(&arc));
+        Ok(arc)
     }
     /// Every zone refilled (#1224). In the embedded editor KiCad fills `RefillZones` with no zones after the request ends (CallAfter
     /// zoneFillAll, bp.13.1 api_handler_pcb.cpp), outside the request's actor: the fill came back as the person's "Fill Zone(s)" edit, and it
@@ -1484,7 +1515,12 @@ impl Run<'_> {
     async fn pick(&mut self, sel: &Value) -> Result<Vec<(Value, Value)>, String> {
         let kind = sel["kind"].as_str().unwrap_or("").to_string();
         let human: std::collections::HashMap<String, String> = if self.board || sel["sheet"].is_null() { Default::default() } else { self.sheets().await?.into_iter().map(|(h, p)| (p.to_string(), h)).collect() };
-        Ok(self.items(&kind).await?.into_iter().filter(|(raw, sheet)| { let mut r = row(&kind, raw, true); if r.get("sheet").is_none() { if let Some(h) = human.get(&sheet.to_string()) { r["sheet"] = json!(h) } } matches(sel, &r) }).collect())
+        let items = self.items(&kind).await?;
+        Ok(items.iter().filter_map(|(raw, sheet)| {
+            let mut r = row(&kind, raw, true);
+            if r.get("sheet").is_none() { if let Some(h) = human.get(&sheet.to_string()) { r["sheet"] = json!(h) } }
+            matches(sel, &r).then(|| (raw.clone(), sheet.clone()))
+        }).collect())
     }
     async fn begin(&mut self) -> Result<(), String> {
         if self.commit.is_none() { self.commit = Some(self.c.call(&format!("{C}BeginCommit"), json!({"header": self.header(&Value::Null)})).await?["id"].clone()) }
@@ -1626,11 +1662,11 @@ impl Run<'_> {
     async fn sheet_boxes(&mut self, sheet: &Value) -> Result<Vec<((f64, f64, f64, f64), String)>, String> {
         let want = if sheet.is_null() { self.sheets().await?.first().map(|s| s.1["path"].clone()).unwrap_or(Value::Null) } else { sheet["path"].clone() };
         let mut out = vec![]; let r2 = |v: f64| (v * 100.0).round() / 100.0;
-        for kind in ["symbol", "wire", "label", "junction", "sheet"] { for (raw, sh) in self.items(kind).await? {
+        for kind in ["symbol", "wire", "label", "junction", "sheet"] { for (raw, sh) in self.items(kind).await?.iter() {
             if !want.is_null() && sh["path"] != want { continue }
-            let rw = row(kind, &raw, false); let at = pair(&rw["at"]);
+            let rw = row(kind, raw, false); let at = pair(&rw["at"]);
             match kind {
-                "symbol" => { let mut pts: Vec<(f64, f64)> = at.into_iter().collect(); pts.extend(sym_pins(&raw).iter().map(|p| p.2)); if pts.is_empty() { continue }
+                "symbol" => { let mut pts: Vec<(f64, f64)> = at.into_iter().collect(); pts.extend(sym_pins(raw).iter().map(|p| p.2)); if pts.is_empty() { continue }
                     let b = pts.iter().fold((f64::MAX, f64::MAX, f64::MIN, f64::MIN), |m, p| (m.0.min(p.0), m.1.min(p.1), m.2.max(p.0), m.3.max(p.1))); out.push(((b.0 - 2.0, b.1 - 2.0, b.2 + 2.0, b.3 + 2.0), format!("{}", rw["ref"].as_str().unwrap_or("a symbol")))) }
                 "wire" => if let (Some(a), Some(z)) = (pair(&rw["from"]), pair(&rw["to"])) { out.push(((a.0.min(z.0) - 0.3, a.1.min(z.1) - 0.3, a.0.max(z.0) + 0.3, a.1.max(z.1) + 0.3), format!("the wire {},{} to {},{}", r2(a.0), r2(a.1), r2(z.0), r2(z.1)))) },
                 "label" => if let Some((x, y)) = at { let t = rw["text"].as_str().unwrap_or(""); out.push(((x - 0.5, y - 1.5, x + t.len() as f64 * 1.1, y + 0.5), format!("the label {t}"))) },
@@ -1749,7 +1785,7 @@ impl Run<'_> {
         let en = self.c.call(&format!("{B}GetBoardEnabledLayers"), json!({"board": self.doc})).await?;
         let enabled: Vec<String> = en["layers"].as_array().into_iter().flatten().filter_map(|l| l.as_str().map(str::to_string)).collect();
         let mut raw: Vec<Vec<Value>> = vec![];
-        for k in ["footprint", "track", "arc", "via", "zone", "shape"] { raw.push(self.items(k).await?.into_iter().map(|(v, _)| v).collect()) }
+        for k in ["footprint", "track", "arc", "via", "zone", "shape"] { raw.push(self.items(k).await?.iter().map(|(v, _)| v.clone()).collect()) }
         let rules = self.c.call(&format!("{B}GetBoardDesignRules"), json!({"board": self.doc})).await?;
         let nets = self.c.call(&format!("{B}GetNets"), json!({"board": self.doc})).await?;
         let names: Vec<Value> = nets["nets"].as_array().into_iter().flatten().filter(|n| n["name"].as_str().is_some_and(|s| !s.is_empty())).map(|n| json!({"name": n["name"]})).collect();
@@ -1802,7 +1838,7 @@ impl Run<'_> {
                 // KiCad shows a commit's changes only once it ends: a find after a change ends the commit so far, and its rows are the document as changed
                 self.settle(i).await?;
                 let wf = sel["fields"].as_bool().unwrap_or(false);
-                let rows: Vec<Value> = if kind == "pad" { let fsel = json!({"kind": "footprint", "ref": sel["ref"].clone()}); let fps = if sel["ref"].is_null() { self.items("footprint").await? } else { self.pick(&fsel).await? };
+                let rows: Vec<Value> = if kind == "pad" { let fsel = json!({"kind": "footprint", "ref": sel["ref"].clone()}); let fps = if sel["ref"].is_null() { self.items("footprint").await? } else { std::sync::Arc::new(self.pick(&fsel).await?) };
                         fps.iter().flat_map(|(f, _)| pad_rows(f)).filter(|r| matches(&sel, r)).collect() }
                     else if sel["raw"].as_bool().unwrap_or(false) { self.pick(&sel).await?.into_iter().map(|(raw, _)| raw).collect() }
                     else { self.pick(&sel).await?.iter().map(|(raw, _)| row(&kind, raw, wf)).collect() };
@@ -1890,8 +1926,48 @@ impl Run<'_> {
                         let inside = |dx: f64, dy: f64| g.0 + dx >= area[0] && g.1 + dy >= area[1] && g.2 + dx <= area[2] && g.3 + dy <= area[3];
                         let was = over(0.0, 0.0);
                         if op["fit"] != json!(false) && (!was.is_empty() || (given.is_some() && !inside(0.0, 0.0))) {
-                            let n = (((area[2] - area[0]).max(area[3] - area[1]) / 1.27).ceil() as i64).clamp(1, 300); let mut best: Option<(f64, f64)> = None;
-                            for ix in -n..=n { for iy in -n..=n { let (dx, dy) = (ix as f64 * 1.27, iy as f64 * 1.27); if best.map_or(false, |b| dx.abs() + dy.abs() >= b.0.abs() + b.1.abs()) || !inside(dx, dy) || !over(dx, dy).is_empty() { continue } best = Some((dx, dy)) } }
+                            let n = (((area[2] - area[0]).max(area[3] - area[1]) / 1.27).ceil() as i64).clamp(1, 300);
+                            // Index `there` in a coarse 10mm spatial grid and search by increasing Manhattan radius
+                            // so the first free cell found is guaranteed minimal |dx|+|dy| without scanning 360k points.
+                            const CELL: f64 = 10.0;
+                            let mut grid: std::collections::HashMap<(i64, i64), Vec<usize>> = std::collections::HashMap::new();
+                            for (idx, (o, _)) in there.iter().enumerate() {
+                                let (x0, x1) = ((o.0 / CELL).floor() as i64, (o.2 / CELL).floor() as i64);
+                                let (y0, y1) = ((o.1 / CELL).floor() as i64, (o.3 / CELL).floor() as i64);
+                                for cx in x0..=x1 { for cy in y0..=y1 { grid.entry((cx, cy)).or_default().push(idx); } }
+                            }
+                            let any_over = |dx: f64, dy: f64| -> bool {
+                                for b in &boxes {
+                                    let (x0, x1) = (((b.0 + dx) / CELL).floor() as i64, ((b.2 + dx) / CELL).floor() as i64);
+                                    let (y0, y1) = (((b.1 + dy) / CELL).floor() as i64, ((b.3 + dy) / CELL).floor() as i64);
+                                    for cx in x0..=x1 {
+                                        for cy in y0..=y1 {
+                                            if let Some(idxs) = grid.get(&(cx, cy)) {
+                                                for &idx in idxs { if hit(b, &there[idx].0, dx, dy) { return true } }
+                                            }
+                                        }
+                                    }
+                                }
+                                false
+                            };
+                            let mut best: Option<(f64, f64)> = None;
+                            'rings: for rad in 0..=(2 * n) {
+                                let ix_min = (-n).max(-rad);
+                                let ix_max = n.min(rad);
+                                for ix in ix_min..=ix_max {
+                                    let rem = rad - ix.abs();
+                                    if rem > n { continue }
+                                    let iys = if rem == 0 { [0, 0] } else { [-rem, rem] };
+                                    let count = if rem == 0 { 1 } else { 2 };
+                                    for &iy in &iys[..count] {
+                                        let (dx, dy) = (ix as f64 * 1.27, iy as f64 * 1.27);
+                                        if inside(dx, dy) && !any_over(dx, dy) {
+                                            best = Some((dx, dy));
+                                            break 'rings;
+                                        }
+                                    }
+                                }
+                            }
                             match best {
                                 Some((dx, dy)) => { let r4 = |v: f64| (v * 1e4).round() / 1e4;
                                     let mv = |v: &mut Value| if let Some((x, y)) = pair(v) { *v = json!([r4(x + dx), r4(y + dy)]) };
@@ -1968,7 +2044,7 @@ impl Run<'_> {
                 // ripup: the nets' own tracks and vias go first, and they are routed afresh
                 let mut ripped = 0usize; let rip: Vec<String> = if op["ripup"].as_bool().unwrap_or(false) { nets.clone() } else { crossing.clone() };
                 if !rip.is_empty() { let nets = &rip; let mut ids = vec![];
-                    for k in ["track", "arc", "via"] { for (raw, _) in self.items(k).await? { if raw["net"]["name"].as_str().is_some_and(|n| nets.iter().any(|x| x == n)) { ids.push(raw["id"].clone()) } } }
+                    for k in ["track", "arc", "via"] { for (raw, _) in self.items(k).await?.iter() { if raw["net"]["name"].as_str().is_some_and(|n| nets.iter().any(|x| x == n)) { ids.push(raw["id"].clone()) } } }
                     if !ids.is_empty() { ripped = ids.len(); self.begin().await?; self.refill_all = true; self.c.call(&format!("{C}DeleteItems"), json!({"header": self.header(&Value::Null), "item_ids": ids})).await?; }
                     board.items.retain(|it| !(matches!(it.kind, kr::Kind::Track | kr::Kind::Via) && nets.contains(&it.net))) }
                 let layers = op["layers"].as_array().into_iter().flatten().map(|l| { let l = l.as_str().unwrap_or(""); board.layer(l).ok_or(format!("no copper layer `{l}`: {}", board.layers.join(", "))) }).collect::<Result<Vec<_>, _>>()?;
@@ -2017,10 +2093,19 @@ impl Run<'_> {
                 if !self.vacated.is_empty() {
                     let mut open: Vec<(String, kr::P)> = self.vacated.iter().map(|v| (v.0.clone(), kr::P(v.1, v.2))).collect();
                     let pt = |v: &Value| kr::P(mm(&v["x_nm"]), mm(&v["y_nm"]));
-                    let mut old: Vec<(Value, kr::P, kr::P, f64, String, bool)> = self.items("track").await?.into_iter().map(|(r, _)| r).filter(|r| r["net"]["name"].as_str().is_some_and(|n| self.vacated.iter().any(|x| x.0 == n) && !rip.iter().any(|x| x == n)))
-                        .map(|r| { let (a, z, w, l) = (pt(&r["start"]), pt(&r["end"]), mm(&r["width"]["value_nm"]), format!("{}|{}", r["net"]["name"].as_str().unwrap_or(""), r["layer"].as_str().unwrap_or(""))); (r, a, z, w, l, true) }).collect();
+                    let mut old: Vec<(Value, kr::P, kr::P, f64, String, bool)> = self.items("track").await?.iter().map(|(r, _)| r).filter(|r| r["net"]["name"].as_str().is_some_and(|n| self.vacated.iter().any(|x| x.0 == n) && !rip.iter().any(|x| x == n)))
+                        .map(|r| { let (a, z, w, l) = (pt(&r["start"]), pt(&r["end"]), mm(&r["width"]["value_nm"]), format!("{}|{}", r["net"]["name"].as_str().unwrap_or(""), r["layer"].as_str().unwrap_or(""))); (r.clone(), a, z, w, l, true) }).collect();
                     let new: Vec<(kr::P, kr::P, f64, String)> = items.iter().filter(|i| i["@type"].as_str().is_some_and(|t| t.ends_with(".Track"))).map(|i| (pt(&i["start"]), pt(&i["end"]), mm(&i["width"]["value_nm"]), format!("{}|{}", i["net"]["name"].as_str().unwrap_or(""), i["layer"].as_str().unwrap_or("")))).collect();
                     let vias: Vec<(kr::P, f64, String)> = items.iter().filter(|i| i["@type"].as_str().is_some_and(|t| t.ends_with(".Via"))).map(|i| (pt(&i["position"]), mm(&i["pad_stack"]["copper_layers"][0]["size"]["x_nm"]) / 2.0, i["net"]["name"].as_str().unwrap_or("").to_string())).collect();
+                    // Pre-bucket tracks/stands/vias by key/net so stub trimming is O(T_net^2) per net instead of O(T_all^2).
+                    let mut old_by_key: std::collections::HashMap<String, Vec<usize>> = std::collections::HashMap::new();
+                    for (idx, o) in old.iter().enumerate() { old_by_key.entry(o.4.clone()).or_default().push(idx); }
+                    let mut new_by_key: std::collections::HashMap<&str, Vec<usize>> = std::collections::HashMap::new();
+                    for (idx, o) in new.iter().enumerate() { new_by_key.entry(o.3.as_str()).or_default().push(idx); }
+                    let mut stands_by_net: std::collections::HashMap<&str, Vec<usize>> = std::collections::HashMap::new();
+                    for (idx, s) in stands.iter().enumerate() { stands_by_net.entry(s.net.as_str()).or_default().push(idx); }
+                    let mut vias_by_net: std::collections::HashMap<&str, Vec<usize>> = std::collections::HashMap::new();
+                    for (idx, v) in vias.iter().enumerate() { vias_by_net.entry(v.2.as_str()).or_default().push(idx); }
                     let (mut gone, mut cut): (Vec<Value>, Vec<Value>) = (vec![], vec![]);
                     for _ in 0..40 { let mut changed = false;
                         for k in 0..old.len() { if !old[k].5 { continue } let (a, z, w, key) = (old[k].1, old[k].2, old[k].3, old[k].4.clone()); let net = key.split('|').next().unwrap_or("").to_string();
@@ -2028,10 +2113,18 @@ impl Run<'_> {
                             let ends: Vec<bool> = [a, z].iter().map(|e| open.iter().any(|o| o.0 == net && o.1.dist(*e) < 0.02)).collect(); if !ends[0] && !ends[1] { continue } let li = copper.iter().position(|c| layer_enum(c) == key.split('|').nth(1).unwrap_or(""));
                             // where along it (0 at its start, 1 at its end) something of its net joins it: another track's end, a pad, a via
                             let mut at: Vec<f64> = vec![]; let len = a.dist(z).max(1e-9); let along = |q: kr::P| (((q.0 - a.0) * (z.0 - a.0) + (q.1 - a.1) * (z.1 - a.1)) / (len * len)).clamp(0.0, 1.0);
-                            for (j, o) in old.iter().enumerate() { if j != k && o.5 && o.4 == key { for q in [o.1, o.2] { if kr::seg_dist(q, a, z) <= w / 2.0 + 1e-3 { at.push(along(q)) } } for (q, t) in [(a, 0.0), (z, 1.0)] { if kr::seg_dist(q, o.1, o.2) <= o.3 / 2.0 + 1e-3 { at.push(t) } } } }
-                            for o in new.iter().filter(|o| o.3 == key) { for q in [o.0, o.1] { if kr::seg_dist(q, a, z) <= w / 2.0 + 1e-3 { at.push(along(q)) } } for (q, t) in [(a, 0.0), (z, 1.0)] { if kr::seg_dist(q, o.0, o.1) <= o.2 / 2.0 + 1e-3 { at.push(t) } } }
-                            for s in stands.iter().filter(|s| s.net == net && li.map_or(true, |l| s.layers & 1 << l != 0)) { let c = s.shape.anchor(a); let n = kr::P(a.0 + (z.0 - a.0) * along(c), a.1 + (z.1 - a.1) * along(c)); if s.shape.dist(n) <= 1e-3 { at.push(along(c)) } for (q, t) in [(a, 0.0), (z, 1.0)] { if s.shape.dist(q) <= 1e-3 { at.push(t) } } }
-                            for (c, r, vn) in vias.iter().filter(|v| v.2 == net) { if kr::seg_dist(*c, a, z) <= *r { at.push(along(*c)) } }
+                            if let Some(idxs) = old_by_key.get(&key) {
+                                for &j in idxs { let o = &old[j]; if j != k && o.5 { for q in [o.1, o.2] { if kr::seg_dist(q, a, z) <= w / 2.0 + 1e-3 { at.push(along(q)) } } for (q, t) in [(a, 0.0), (z, 1.0)] { if kr::seg_dist(q, o.1, o.2) <= o.3 / 2.0 + 1e-3 { at.push(t) } } } }
+                            }
+                            if let Some(idxs) = new_by_key.get(key.as_str()) {
+                                for &j in idxs { let o = &new[j]; for q in [o.0, o.1] { if kr::seg_dist(q, a, z) <= w / 2.0 + 1e-3 { at.push(along(q)) } } for (q, t) in [(a, 0.0), (z, 1.0)] { if kr::seg_dist(q, o.0, o.1) <= o.2 / 2.0 + 1e-3 { at.push(t) } } }
+                            }
+                            if let Some(idxs) = stands_by_net.get(net.as_str()) {
+                                for &j in idxs { let s = &stands[j]; if li.map_or(true, |l| s.layers & 1 << l != 0) { let c = s.shape.anchor(a); let n = kr::P(a.0 + (z.0 - a.0) * along(c), a.1 + (z.1 - a.1) * along(c)); if s.shape.dist(n) <= 1e-3 { at.push(along(c)) } for (q, t) in [(a, 0.0), (z, 1.0)] { if s.shape.dist(q) <= 1e-3 { at.push(t) } } } }
+                            }
+                            if let Some(idxs) = vias_by_net.get(net.as_str()) {
+                                for &j in idxs { let (c, r, _) = &vias[j]; if kr::seg_dist(*c, a, z) <= *r { at.push(along(*c)) } }
+                            }
                             let (lo, hi) = at.iter().fold((f64::MAX, f64::MIN), |m, t| (m.0.min(*t), m.1.max(*t)));
                             // (the end that stood on the pad is the one cut back; the other end stays as it is)
                             let (lo, hi) = (if ends[0] { lo } else { 0.0 }, if ends[1] { hi } else { 1.0 });
@@ -2051,12 +2144,25 @@ impl Run<'_> {
                 let mut broken: Vec<Value> = vec![];
                 if !items.is_empty() {
                     let pt = |v: &Value| kr::P(mm(&v["x_nm"]), mm(&v["y_nm"])); let is_track = |i: &Value| i["@type"].as_str().is_some_and(|t| t.ends_with(".Track"));
-                    let ends: Vec<(kr::P, String, String)> = items.iter().filter(|i| is_track(i)).flat_map(|i| [(pt(&i["start"]), i["net"]["name"].as_str().unwrap_or("").to_string(), i["layer"].as_str().unwrap_or("").to_string()), (pt(&i["end"]), i["net"]["name"].as_str().unwrap_or("").to_string(), i["layer"].as_str().unwrap_or("").to_string())]).collect();
-                    let mut lines: Vec<(Value, bool)> = self.items("track").await?.into_iter().map(|(r, _)| (r, true)).filter(|(r, _)| ends.iter().any(|e| r["net"]["name"] == e.1.as_str())).collect();
+                    let mut ends_by_key: std::collections::HashMap<(String, String), Vec<kr::P>> = std::collections::HashMap::new();
+                    let mut end_nets: std::collections::HashSet<String> = std::collections::HashSet::new();
+                    for i in items.iter().filter(|i| is_track(i)) {
+                        let net = i["net"]["name"].as_str().unwrap_or("").to_string();
+                        let lay = i["layer"].as_str().unwrap_or("").to_string();
+                        end_nets.insert(net.clone());
+                        let entry = ends_by_key.entry((net, lay)).or_default();
+                        entry.push(pt(&i["start"]));
+                        entry.push(pt(&i["end"]));
+                    }
+                    let mut lines: Vec<(Value, bool)> = self.items("track").await?.iter().filter(|(r, _)| r["net"]["name"].as_str().is_some_and(|n| end_nets.contains(n))).map(|(r, _)| (r.clone(), true)).collect();
                     lines.extend(items.iter().filter(|i| is_track(i)).cloned().map(|i| (i, false)));
                     let mut k = 0; let mut extra: Vec<Value> = vec![]; let mut changed: Vec<usize> = vec![];
                     while k < lines.len() { let (a, z) = (pt(&lines[k].0["start"]), pt(&lines[k].0["end"]));
-                        let hit = ends.iter().find(|e| lines[k].0["net"]["name"] == e.1.as_str() && lines[k].0["layer"] == e.2.as_str() && kr::seg_dist(e.0, a, z) < 1e-3 && e.0.dist(a) > 0.01 && e.0.dist(z) > 0.01).map(|e| e.0);
+                        let net = lines[k].0["net"]["name"].as_str().unwrap_or("");
+                        let lay = lines[k].0["layer"].as_str().unwrap_or("");
+                        let hit = ends_by_key.get(&(net.to_string(), lay.to_string())).and_then(|pts| {
+                            pts.iter().copied().find(|&p| kr::seg_dist(p, a, z) < 1e-3 && p.dist(a) > 0.01 && p.dist(z) > 0.01)
+                        });
                         match hit { Some(m) => { let mut rest = lines[k].0.clone(); if let Some(o) = rest.as_object_mut() { o.remove("id"); } rest["start"] = to_xy(m.0, m.1); lines[k].0["end"] = to_xy(m.0, m.1);
                                 if lines[k].1 && !changed.contains(&k) { changed.push(k) } lines.push((rest.clone(), false)); extra.push(rest) }
                             None => k += 1 } }
@@ -2516,6 +2622,9 @@ pub async fn run_with_timeouts(
         if let Some(lint) = merge_schematic_lint(quality, stats.as_ref(), geom.as_ref()) {
             out["schematic_lint"] = lint;
         }
+    }
+    if c.served() == Some(super::ipc::HEADLESS) && out["saved"] == true {
+        super::ipc::retire_if_bloated(path).await;
     }
     cap_response(&mut out, RESPONSE_MAX_CHARS, spill_dir);
     Ok(out)
