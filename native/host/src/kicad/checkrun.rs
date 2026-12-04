@@ -647,6 +647,36 @@ async fn run_cli(hub: &Arc<Hub>, pro: &str, f: &project::Files, s: &str, cancel:
 #[cfg(unix)] fn killed(st: &std::process::ExitStatus) -> bool { use std::os::unix::process::ExitStatusExt; st.signal() == Some(9) }
 #[cfg(not(unix))] fn killed(_: &std::process::ExitStatus) -> bool { false }
 
+/// Recent `report_of` results keyed by canonical target path -> `(disk_rev, report)`.
+/// Avoids re-running `kicad-cli pcb drc` / `sch erc` for `kicad_edit`'s `check_before` on consecutive
+/// edits when the post-save check from the previous edit already checked the exact files on disk.
+static EDIT_REPORT_CACHE: OnceLock<Mutex<HashMap<String, (String, Value)>>> = OnceLock::new();
+
+fn edit_report_rev(path: &str, board: bool) -> String {
+    let pro = ipc::pro_of(path);
+    let target = if board { path.to_string() } else { root_sch(path) };
+    let files = if !pro.is_empty() {
+        project::Files {
+            pro: pro.clone(),
+            pcb: if board { target.clone() } else { String::new() },
+            sch: if board { format!("{}.kicad_sch", pro.trim_end_matches(".kicad_pro")) } else { target.clone() },
+            ..Default::default()
+        }
+    } else {
+        let dir = Path::new(&target).parent().map(Path::to_path_buf).unwrap_or_default();
+        let mut ps = vec![PathBuf::from(&target)];
+        if board {
+            ps.push(Path::new(&target).with_extension("kicad_dru"));
+            sheet_files(&dir, 3, &mut ps);
+        } else {
+            sheet_files(&dir, 3, &mut ps);
+        }
+        return stamps(&ps);
+    };
+    let (erc_rev, drc_rev) = disk_revs(&files);
+    if board { drc_rev } else { erc_rev }
+}
+
 /// KiCad's check of one saved document as kicad-cli reports it (JSON): DRC of a board, ERC of a schematic. For `kicad_edit`, which says
 /// what an edit added to it (kedit::check_delta). None: no kicad-cli, or no report within 90 s.
 pub async fn report_of(hub: &Arc<Hub>, path: &str) -> Option<Value> {
@@ -654,19 +684,44 @@ pub async fn report_of(hub: &Arc<Hub>, path: &str) -> Option<Value> {
     let board = path.ends_with(".kicad_pcb"); let dir = cache_dir(hub); let _ = std::fs::create_dir_all(&dir);
     let out = dir.join(format!("edit-{}-{}.json", std::process::id(), ks::digest(&format!("{path}{:?}", std::time::Instant::now()))));
     let target = if board { path.to_string() } else { root_sch(path) };
+    let rev_before = {
+        let p = path.to_string();
+        tokio::task::spawn_blocking(move || edit_report_rev(&p, board)).await.unwrap_or_default()
+    };
     let argv: Vec<String> = [rt.cli.as_str(), if board { "pcb" } else { "sch" }, if board { "drc" } else { "erc" }, "--format", "json", "--units", "mm", "-o", &out.to_string_lossy(), &target].iter().map(|s| s.to_string()).chain(board.then(|| "--schematic-parity".to_string())).collect();
     let mut cmd = low_priority(&argv);
     cmd.kill_on_drop(true).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
     let done = tokio::time::timeout(Duration::from_secs(90), async { cmd.spawn().ok()?.wait().await.ok() }).await;
     let text = std::fs::read_to_string(&out).ok(); let _ = std::fs::remove_file(&out);
-    done.ok().flatten()?; serde_json::from_str(&text?).ok()
+    done.ok().flatten()?;
+    let val: Value = serde_json::from_str(&text?).ok()?;
+    if !rev_before.is_empty() {
+        let p = path.to_string();
+        let rev_after = tokio::task::spawn_blocking(move || edit_report_rev(&p, board)).await.unwrap_or_default();
+        if rev_after == rev_before {
+            let mut cache = EDIT_REPORT_CACHE.get_or_init(Default::default).lock().unwrap();
+            if cache.len() >= 16 && !cache.contains_key(&target) { cache.clear(); }
+            cache.insert(target, (rev_before, val.clone()));
+        }
+    }
+    Some(val)
 }
-/// KiCad's check of one saved document, reusing the background check's finished report when its revision matches the files on disk
-/// right now (`cached_report`), otherwise running kicad-cli (`report_of`). Used for `kicad_edit`'s "before" check; the "after" check
-/// always calls `report_of` directly.
+/// KiCad's check of one saved document, reusing the last `report_of` or the background check's finished report when its revision matches
+/// the files on disk right now (`cached_report`), otherwise running kicad-cli (`report_of`). Used for `kicad_edit`'s "before" check; the
+/// "after" check always calls `report_of` directly.
 pub async fn report_of_cached(hub: &Arc<Hub>, path: &str) -> Option<Value> {
     let p = path.to_string();
-    if let Ok(Some(v)) = tokio::task::spawn_blocking(move || cached_report(&p)).await { return Some(v) }
+    if let Ok(Some(v)) = tokio::task::spawn_blocking(move || {
+        let board = p.ends_with(".kicad_pcb");
+        let target = if board { p.clone() } else { root_sch(&p) };
+        let live_rev = edit_report_rev(&p, board);
+        if !live_rev.is_empty() {
+            if let Some((rev, val)) = EDIT_REPORT_CACHE.get_or_init(Default::default).lock().unwrap().get(&target) {
+                if rev == &live_rev { return Some(val.clone()) }
+            }
+        }
+        cached_report(&p)
+    }).await { return Some(v) }
     report_of(hub, path).await
 }
 /// The root schematic of the project `path` belongs to (a sub-sheet is checked and netlisted through its root).

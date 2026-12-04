@@ -30,10 +30,22 @@ pub fn allow_key(project: &str) -> String { format!("mcp.agents.{project}") }
 pub const PCBPARTS_KEY: &str = "mcp.pcbparts";
 
 /// Where a command is found for an agent of this hub (the PATH agents run with): its path, or None.
+/// Cached briefly keyed by `(cmd, PATH)` so `info()` / `publish()` does not rescan PATH directories on every tool call.
 pub fn which(cmd: &str) -> Option<PathBuf> {
     let p = std::path::Path::new(cmd);
     if p.is_absolute() || cmd.contains('/') { return p.is_file().then(|| p.to_path_buf()) }
-    crate::agents::proc::search_dirs().iter().flat_map(|d| [d.join(cmd), d.join(format!("{cmd}.exe")), d.join(format!("{cmd}.cmd"))]).find(|c| c.is_file())
+    static CACHE: OnceLock<Mutex<HashMap<(String, String), (std::time::Instant, Option<PathBuf>)>>> = OnceLock::new();
+    let path_key = std::env::var("PATH").unwrap_or_default();
+    let k = (cmd.to_string(), path_key);
+    let cache = CACHE.get_or_init(Default::default);
+    if let Some((at, res)) = cache.lock().unwrap().get(&k) {
+        if at.elapsed() < std::time::Duration::from_secs(30) { return res.clone() }
+    }
+    let found = crate::agents::proc::search_dirs().iter().flat_map(|d| [d.join(cmd), d.join(format!("{cmd}.exe")), d.join(format!("{cmd}.cmd"))]).find(|c| c.is_file());
+    let mut g = cache.lock().unwrap();
+    if g.len() >= 128 && !g.contains_key(&k) { g.clear(); }
+    g.insert(k, (std::time::Instant::now(), found.clone()));
+    found
 }
 fn path_env() -> Option<(String, String)> { std::env::join_paths(crate::agents::proc::search_dirs()).ok().map(|j| ("PATH".to_string(), j.to_string_lossy().into_owned())) }
 
@@ -149,13 +161,30 @@ impl Mcpx {
     pub fn used(&self, id: &str, tool: &str, ok: bool, err: &str) {
         { let mut m = self.st.lock().unwrap(); let e = m.entry(id.to_string()).or_default(); e.used_at = now_s(); e.used_tool = tool.into(); e.used_n += 1;
           if !ok { e.err_at = now_s(); e.err = format!("{tool}: {err}").chars().take(300).collect(); } }
-        self.save_st(); self.publish_soon();
+        self.flush_soon();
     }
     pub fn failed(&self, id: &str, err: &str, stderr: &str) {
         { let mut m = self.st.lock().unwrap(); let e = m.entry(id.to_string()).or_default(); e.err_at = now_s(); e.err = err.chars().take(300).collect(); e.stderr = health::tail(stderr); }
-        self.save_st(); self.publish_soon();
+        self.flush_soon();
     }
-    fn publish_soon(&self) { if let Some(m) = get() { tokio::spawn(async move { m.publish().await }); } }
+    /// Coalesce `save_st` (off-thread) and `publish` so rapid MCP tool calls do not synchronously
+    /// rewrite `mcp/state.json` and recompute full MCP info on every single call.
+    fn flush_soon(&self) {
+        static SCHEDULED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if SCHEDULED.swap(true, std::sync::atomic::Ordering::AcqRel) { return }
+        if let Some(m) = get() {
+            tokio::spawn(async move {
+                tokio::time::sleep(std::time::Duration::from_millis(750)).await;
+                SCHEDULED.store(false, std::sync::atomic::Ordering::Release);
+                let m2 = m.clone();
+                let _ = tokio::task::spawn_blocking(move || m2.save_st()).await;
+                m.publish().await;
+            });
+        } else {
+            SCHEDULED.store(false, std::sync::atomic::Ordering::Release);
+            self.save_st();
+        }
+    }
 
     /// The live check; its report is kept for the card.
     pub async fn test(self: &Arc<Self>, id: &str) -> Result<Report, String> {

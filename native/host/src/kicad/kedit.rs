@@ -2297,45 +2297,56 @@ pub async fn run_with_timeouts(
     // KiCad's own check before the edit, so the answer can say what the edit added to it (check: false leaves it out)
     let will_save = writes(&a["ops"]) && ops.iter().any(|o| !matches!(verb(o), "find" | "reload_library" | "revert" | "close" | ""));
     let checking = will_save && a["save"].as_bool().unwrap_or(true) && a["check"].as_bool().unwrap_or(true);
-    let mut check_before_note: Option<String> = None;
-    let before = if checking {
+    // Pure in-memory IPC ops do not touch files on disk until `SaveDocument`, so we can overlap a cold
+    // `check_before` (`kicad-cli` reading the saved file) with the IPC edits and drop it if an op fails.
+    let ops_touch_disk = ops.iter().any(|o| {
+        matches!(verb(o), "import_netlist" | "revert" | "close" | "ipc")
+            || o.get("add").and_then(Value::as_array).is_some_and(|xs| xs.iter().any(|x| x.get("sheet").is_some()))
+    });
+    let check_before_fut = async {
+        if !checking {
+            return Ok::<(Value, Option<String>), String>((Value::Null, None));
+        }
         let rem = deadline.saturating_duration_since(std::time::Instant::now());
         let lim = timeouts.check_before.min(rem);
         if lim.is_zero() {
-            check_before_note = Some(format!("pre-edit DRC/ERC skipped (kicad_edit {} budget exhausted)", fmt_dur(timeouts.total)));
-            Value::Null
+            Ok((Value::Null, Some(format!("pre-edit DRC/ERC skipped (kicad_edit {} budget exhausted)", fmt_dur(timeouts.total)))))
         } else {
             match tokio::time::timeout(lim, c.check_before()).await {
-                Ok(Ok(v)) => v,
-                Ok(Err(_)) => Value::Null,
-                Err(_) => {
-                    check_before_note = Some(format!("pre-edit DRC/ERC timed out after {}; check delta skipped", fmt_dur(lim)));
-                    Value::Null
-                }
+                Ok(Ok(v)) => Ok((v, None)),
+                Ok(Err(_)) => Ok((Value::Null, None)),
+                Err(_) => Ok((Value::Null, Some(format!("pre-edit DRC/ERC timed out after {}; check delta skipped", fmt_dur(lim))))),
             }
         }
-    } else {
-        Value::Null
     };
-
-    let mut results = vec![];
-    for (i, op) in ops.iter().enumerate() {
-        let step_res = if std::time::Instant::now() >= deadline {
-            Err(format!("kicad_edit timed out after {}", fmt_dur(timeouts.total)))
-        } else {
-            r.op(i, op).await
+    let (before, check_before_note, results) = if checking && !ops_touch_disk {
+        let ops_fut = async {
+            let mut results = vec![];
+            for (i, op) in ops.iter().enumerate() {
+                let step_res = if std::time::Instant::now() >= deadline {
+                    Err(format!("kicad_edit timed out after {}", fmt_dur(timeouts.total)))
+                } else {
+                    r.op(i, op).await
+                };
+                match step_res {
+                    Ok(v) => results.push(v),
+                    Err(e) => return Err((i, e)),
+                }
+            }
+            Ok(results)
         };
-        match step_res {
-            Ok(v) => results.push(v),
-            Err(e) => {
+        match tokio::try_join!(
+            async { check_before_fut.await.map_err(|e| (0usize, e)) },
+            ops_fut,
+        ) {
+            Ok(((before, note), results)) => (before, note, results),
+            Err((i, e)) => {
+                let op = &ops[i];
                 let _ = tokio::time::timeout(timeouts.cleanup, r.end("CMA_DROP", "")).await;
                 let ran: Vec<&str> = ops[..i].iter().map(verb).filter(|v| matches!(*v, "netclass" | "rule" | "refill" | "reload_library" | "import_netlist" | "page_settings" | "title_block" | "revert" | "close" | "ipc")).collect();
                 let ran = if ran.is_empty() { String::new() } else { format!(" (already applied, not undone: {})", ran.join(", ")) };
-                // an op that needed the changes so far in the document (a find, a delete or set of what this call added, a symbol's placement)
-                // ended that commit: what came before it stays, and is saved so the file and the document agree
                 if r.split > 0 && !r.closed {
                     let at = format!("op {} ({})", r.split, verb(&ops[r.split - 1]));
-                    // (new sheets end the commit after themselves: they are kept with what came before them)
                     if r.split_incl {
                         let kept = format!("The new sheets of {at} and the changes before them");
                         if !a["save"].as_bool().unwrap_or(true) { return Err(format!("op {} ({}): {e}. {kept} were already committed in KiCad (not saved: save is false); the rest were dropped{ran}. Do not add those sheets again.", i + 1, verb(op))) }
@@ -2354,7 +2365,44 @@ pub async fn run_with_timeouts(
                 return Err(format!("op {} ({}): {e}. Nothing was saved; this call's item changes were dropped{ran}.", i + 1, verb(op)));
             }
         }
-    }
+    } else {
+        let (before, check_before_note) = check_before_fut.await?;
+        let mut results = vec![];
+        for (i, op) in ops.iter().enumerate() {
+            let step_res = if std::time::Instant::now() >= deadline {
+                Err(format!("kicad_edit timed out after {}", fmt_dur(timeouts.total)))
+            } else {
+                r.op(i, op).await
+            };
+            match step_res {
+                Ok(v) => results.push(v),
+                Err(e) => {
+                    let _ = tokio::time::timeout(timeouts.cleanup, r.end("CMA_DROP", "")).await;
+                    let ran: Vec<&str> = ops[..i].iter().map(verb).filter(|v| matches!(*v, "netclass" | "rule" | "refill" | "reload_library" | "import_netlist" | "page_settings" | "title_block" | "revert" | "close" | "ipc")).collect();
+                    let ran = if ran.is_empty() { String::new() } else { format!(" (already applied, not undone: {})", ran.join(", ")) };
+                    if r.split > 0 && !r.closed {
+                        let at = format!("op {} ({})", r.split, verb(&ops[r.split - 1]));
+                        if r.split_incl {
+                            let kept = format!("The new sheets of {at} and the changes before them");
+                            if !a["save"].as_bool().unwrap_or(true) { return Err(format!("op {} ({}): {e}. {kept} were already committed in KiCad (not saved: save is false); the rest were dropped{ran}. Do not add those sheets again.", i + 1, verb(op))) }
+                            let saved = match r.c.call(&format!("{C}SaveDocument"), json!({"document": r.doc})).await { Ok(s) if s["not_saved"].is_string() => format!("committed, and KiCad had nothing to save ({})", s["not_saved"].as_str().unwrap_or("")), Ok(_) => "committed and are saved".to_string(), Err(se) => format!("committed in KiCad but the save failed ({se}): they are not on disk") };
+                            return Err(format!("op {} ({}): {e}. {kept} were already {saved}; what else {at} adds and the later ops were dropped{ran}. Do not add those sheets again: send the rest, with sheet: \"name\" for what goes in one.", i + 1, verb(op)));
+                        }
+                        if !a["save"].as_bool().unwrap_or(true) { return Err(format!("op {} ({}): {e}. The changes before {at} were already committed in KiCad (not saved: save is false); the rest were dropped{ran}.", i + 1, verb(op))) }
+                        let saved = match tokio::time::timeout(timeouts.save, r.c.call(&format!("{C}SaveDocument"), json!({"document": r.doc}))).await {
+                            Ok(Ok(s)) if s["not_saved"].is_string() => format!("committed, and KiCad had nothing to save ({})", s["not_saved"].as_str().unwrap_or("")),
+                            Ok(Ok(_)) => "committed and are saved".to_string(),
+                            Ok(Err(se)) => format!("committed in KiCad but the save failed ({se}): they are not on disk"),
+                            Err(_) => format!("committed in KiCad but the save timed out after {}: they may not be on disk", fmt_dur(timeouts.save)),
+                        };
+                        return Err(format!("op {} ({}): {e}. The changes before {at} were already {saved}; {at}'s own and the later ones were dropped{ran}.", i + 1, verb(op)));
+                    }
+                    return Err(format!("op {} ({}): {e}. Nothing was saved; this call's item changes were dropped{ran}.", i + 1, verb(op)));
+                }
+            }
+        }
+        (before, check_before_note, results)
+    };
     if r.closed {
         return Ok(json!({"results": results}));
     }
@@ -2382,61 +2430,76 @@ pub async fn run_with_timeouts(
             let wrong: Vec<String> = r.expect.iter().filter(|(rf, n, v)| !file_prop(texts, rf, n, v)).map(|(rf, n, _)| format!("{rf} {n}")).collect();
             if !wrong.is_empty() { return Err(format!("saved, but the schematic's files do not show: {}. KiCad did not take those; read them with find and set them again.", wrong.join(", "))) }
         } }
-        // the parts this call added, with the net each pin is now on (the saved schematic's own netlist)
-        if out["saved"].is_string() && !r.board && !r.added.is_empty() {
+        // Run post-save schematic netlist export and DRC/ERC check concurrently when both are needed,
+        // avoiding sequential kicad-cli subprocess waits on every schematic edit.
+        let need_nets = out["saved"].is_string() && !r.board && !r.added.is_empty();
+        let need_check = out["saved"].is_string() && check_before_note.is_none() && !before.is_null();
+        let nets_fut = async {
+            if !need_nets { return None }
             let rem = deadline.saturating_duration_since(std::time::Instant::now());
             let lim = timeouts.nets.min(rem);
             if lim.is_zero() {
-                out["nets_note"] = json!(format!("schematic netlist export skipped (kicad_edit {} budget exhausted; edit was saved)", fmt_dur(timeouts.total)));
+                Some(Err(format!("schematic netlist export skipped (kicad_edit {} budget exhausted; edit was saved)", fmt_dur(timeouts.total))))
             } else {
                 match tokio::time::timeout(lim, r.c.nets()).await {
-                    Ok(Ok(all)) => {
-                        let mut m = Map::new();
-                        let mut size = 2usize;
-                        let mut omitted = 0usize;
-                        for a_ref in &r.added {
-                            if let Some(pins) = all.get(a_ref.as_str()).filter(|v| v.is_object()) {
-                                let plen = serde_json::to_string(pins).map(|s| s.len()).unwrap_or(0) + a_ref.len() + 6;
-                                if m.len() >= CAP_ITEMS || (size + plen > NETS_MAX_CHARS && !m.is_empty()) {
-                                    omitted += 1;
-                                    continue;
-                                }
-                                size += plen;
-                                m.insert(a_ref.clone(), pins.clone());
-                            }
-                        }
-                        if !m.is_empty() { out["nets"] = Value::Object(m); }
-                        if omitted > 0 { out["nets_truncated"] = json!(omitted); }
-                    }
-                    Ok(Err(_)) => {}
-                    Err(_) => {
-                        out["nets_note"] = json!(format!("schematic netlist export timed out after {} (edit was saved)", fmt_dur(lim)));
-                    }
+                    Ok(Ok(all)) => Some(Ok(all)),
+                    Ok(Err(_)) => None,
+                    Err(_) => Some(Err(format!("schematic netlist export timed out after {} (edit was saved)", fmt_dur(lim)))),
                 }
             }
+        };
+        let check_fut = async {
+            if !need_check { return None }
+            let rem = deadline.saturating_duration_since(std::time::Instant::now());
+            let lim = timeouts.check_after.min(rem);
+            if lim.is_zero() {
+                Some(Err(format!("post-edit DRC/ERC skipped (kicad_edit {} budget exhausted; edit was saved)", fmt_dur(timeouts.total))))
+            } else {
+                match tokio::time::timeout(lim, r.c.check()).await {
+                    Ok(Ok(now)) if !now.is_null() => Some(Ok(now)),
+                    Ok(_) => None,
+                    Err(_) => Some(Err(format!("post-edit DRC/ERC timed out after {} (edit was saved)", fmt_dur(lim)))),
+                }
+            }
+        };
+        let (nets_res, check_res) = tokio::join!(nets_fut, check_fut);
+        // the parts this call added, with the net each pin is now on (the saved schematic's own netlist)
+        match nets_res {
+            Some(Ok(all)) => {
+                let mut m = Map::new();
+                let mut size = 2usize;
+                let mut omitted = 0usize;
+                for a_ref in &r.added {
+                    if let Some(pins) = all.get(a_ref.as_str()).filter(|v| v.is_object()) {
+                        let plen = serde_json::to_string(pins).map(|s| s.len()).unwrap_or(0) + a_ref.len() + 6;
+                        if m.len() >= CAP_ITEMS || (size + plen > NETS_MAX_CHARS && !m.is_empty()) {
+                            omitted += 1;
+                            continue;
+                        }
+                        size += plen;
+                        m.insert(a_ref.clone(), pins.clone());
+                    }
+                }
+                if !m.is_empty() { out["nets"] = Value::Object(m); }
+                if omitted > 0 { out["nets_truncated"] = json!(omitted); }
+            }
+            Some(Err(note)) => { out["nets_note"] = json!(note); }
+            None => {}
         }
         if out["saved"].is_string() {
             if let Some(note) = check_before_note {
                 out["check_note"] = json!(note);
             } else if !before.is_null() {
-                let rem = deadline.saturating_duration_since(std::time::Instant::now());
-                let lim = timeouts.check_after.min(rem);
-                if lim.is_zero() {
-                    out["check"] = json!({"error": format!("post-edit DRC/ERC skipped (kicad_edit {} budget exhausted; edit was saved)", fmt_dur(timeouts.total))});
-                } else {
-                    match tokio::time::timeout(lim, r.c.check()).await {
-                        Ok(Ok(mut now)) if !now.is_null() => {
-                            // a before-list the background check kept without the library checks (its memory guard, checkrun.rs) is a smaller
-                            // population than kicad-cli reports: the after loses its library findings too, so one the board or sheet had before
-                            // the edit is not read as something the edit added
-                            if before["lib"] == false { let src = if r.board { "drc" } else { "erc" }; library_free(&mut now, src); }
-                            out["check"] = check_delta(&before, &now, if r.touch_all || !r.board { &[] } else { &r.touched });
-                        }
-                        Ok(_) => {}
-                        Err(_) => {
-                            out["check"] = json!({"error": format!("post-edit DRC/ERC timed out after {} (edit was saved)", fmt_dur(lim))});
-                        }
+                match check_res {
+                    Some(Ok(mut now)) => {
+                        // a before-list the background check kept without the library checks (its memory guard, checkrun.rs) is a smaller
+                        // population than kicad-cli reports: the after loses its library findings too, so one the board or sheet had before
+                        // the edit is not read as something the edit added
+                        if before["lib"] == false { let src = if r.board { "drc" } else { "erc" }; library_free(&mut now, src); }
+                        out["check"] = check_delta(&before, &now, if r.touch_all || !r.board { &[] } else { &r.touched });
                     }
+                    Some(Err(err)) => { out["check"] = json!({"error": err}); }
+                    None => {}
                 }
             }
         }

@@ -1502,66 +1502,96 @@ async fn render_pcb_3d(
     let h = (w * 3 / 4).max(200);
     let stem = sanitize_stem(path.file_stem().and_then(|s| s.to_str()).unwrap_or("pcb"));
 
+    // Render requested 3D views concurrently up to the machine's available parallelism,
+    // preserving exact view order in the returned metadata.
+    let workers = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1);
+    let sem = Arc::new(tokio::sync::Semaphore::new(params.views.len().min(workers).max(1)));
+    let mut set = tokio::task::JoinSet::new();
+    for (idx, view) in params.views.iter().enumerate() {
+        let sem = sem.clone();
+        let cli = cli.to_string();
+        let path = path.to_path_buf();
+        let png_path = out_dir.join(format!("{stem}.3d.{view}.png"));
+        let view = view.clone();
+        set.spawn(async move {
+            let _permit = sem.acquire_owned().await.map_err(|e| format!("3d render semaphore error: {e}"))?;
+            let part_path = unique_part_path(&png_path, "part.png");
+            let mut args = vec![
+                "pcb".into(),
+                "render".into(),
+                "--width".into(),
+                w.to_string(),
+                "--height".into(),
+                h.to_string(),
+                "--background".into(),
+                "opaque".into(),
+                "--quality".into(),
+                "basic".into(),
+                "--use-board-stackup-colors".into(),
+            ];
+            match view.as_str() {
+                "top" => args.extend(["--side".into(), "top".into()]),
+                "bottom" => args.extend(["--side".into(), "bottom".into()]),
+                "iso" => args.extend([
+                    "--side".into(),
+                    "top".into(),
+                    "--rotate".into(),
+                    "-45,0,45".into(),
+                    "--perspective".into(),
+                ]),
+                "iso_bottom" => args.extend([
+                    "--side".into(),
+                    "bottom".into(),
+                    "--rotate".into(),
+                    "-45,0,45".into(),
+                    "--perspective".into(),
+                ]),
+                "front" => args.extend(["--side".into(), "front".into()]),
+                "back" => args.extend(["--side".into(), "back".into()]),
+                "left" => args.extend(["--side".into(), "left".into()]),
+                "right" => args.extend(["--side".into(), "right".into()]),
+                _ => unreachable!(),
+            }
+            args.extend([
+                "-o".into(),
+                part_path.to_string_lossy().into_owned(),
+                path.to_string_lossy().into_owned(),
+            ]);
+            if let Err(e) = run_kicad_cli(&cli, &args).await {
+                let _ = std::fs::remove_file(&part_path);
+                return Err(e);
+            }
+            let bytes = std::fs::read(&part_path)
+                .map_err(|e| format!("kicad-cli pcb render wrote no image: {e}"))?;
+            let dims = png_dimensions(&bytes)
+                .ok_or_else(|| "kicad-cli pcb render produced an invalid PNG".to_string())?;
+            crate::plat::fs::rename(&part_path, &png_path)
+                .map_err(|e| format!("could not publish {}: {e}", png_path.display()))?;
+            Ok::<(usize, (u32, u32), String), String>((idx, dims, png_path.to_string_lossy().into_owned()))
+        });
+    }
+    let mut ordered: Vec<Option<((u32, u32), String)>> = vec![None; params.views.len()];
+    while let Some(res) = set.join_next().await {
+        match res {
+            Ok(Ok((idx, dims, p))) => ordered[idx] = Some((dims, p)),
+            Ok(Err(e)) => {
+                set.abort_all();
+                return Err(e);
+            }
+            Err(e) => {
+                set.abort_all();
+                return Err(format!("3d render task failed: {e}"));
+            }
+        }
+    }
     let mut paths = Vec::with_capacity(params.views.len());
     let mut first_dims = (w, h);
-    for (idx, view) in params.views.iter().enumerate() {
-        let png_path = out_dir.join(format!("{stem}.3d.{view}.png"));
-        let part_path = unique_part_path(&png_path, "part.png");
-        let mut args = vec![
-            "pcb".into(),
-            "render".into(),
-            "--width".into(),
-            w.to_string(),
-            "--height".into(),
-            h.to_string(),
-            "--background".into(),
-            "opaque".into(),
-            "--quality".into(),
-            "basic".into(),
-            "--use-board-stackup-colors".into(),
-        ];
-        match view.as_str() {
-            "top" => args.extend(["--side".into(), "top".into()]),
-            "bottom" => args.extend(["--side".into(), "bottom".into()]),
-            "iso" => args.extend([
-                "--side".into(),
-                "top".into(),
-                "--rotate".into(),
-                "-45,0,45".into(),
-                "--perspective".into(),
-            ]),
-            "iso_bottom" => args.extend([
-                "--side".into(),
-                "bottom".into(),
-                "--rotate".into(),
-                "-45,0,45".into(),
-                "--perspective".into(),
-            ]),
-            "front" => args.extend(["--side".into(), "front".into()]),
-            "back" => args.extend(["--side".into(), "back".into()]),
-            "left" => args.extend(["--side".into(), "left".into()]),
-            "right" => args.extend(["--side".into(), "right".into()]),
-            _ => unreachable!(),
-        }
-        args.extend([
-            "-o".into(),
-            part_path.to_string_lossy().into_owned(),
-            path.to_string_lossy().into_owned(),
-        ]);
-        if let Err(e) = run_kicad_cli(cli, &args).await {
-            let _ = std::fs::remove_file(&part_path);
-            return Err(e);
-        }
-        let bytes = std::fs::read(&part_path)
-            .map_err(|e| format!("kicad-cli pcb render wrote no image: {e}"))?;
-        let dims = png_dimensions(&bytes)
-            .ok_or_else(|| "kicad-cli pcb render produced an invalid PNG".to_string())?;
-        crate::plat::fs::rename(&part_path, &png_path)
-            .map_err(|e| format!("could not publish {}: {e}", png_path.display()))?;
+    for (idx, item) in ordered.into_iter().enumerate() {
+        let (dims, p) = item.ok_or_else(|| "missing 3d render output".to_string())?;
         if idx == 0 {
             first_dims = dims;
         }
-        paths.push(png_path.to_string_lossy().into_owned());
+        paths.push(p);
     }
 
     Ok(json!({
@@ -1624,8 +1654,7 @@ async fn render_mech(
                 .unwrap_or("model"),
         );
 
-        let mut paths = Vec::with_capacity(views.len());
-        for view in &views {
+        let render_one = |view: &String| -> Result<String, String> {
             let (yaw, pitch) = match view.as_str() {
                 "iso" => (0.785398f32, 0.61548f32),
                 "front" => (0.0, 0.0),
@@ -1646,8 +1675,32 @@ async fn render_mech(
                 let _ = std::fs::remove_file(&part_path);
                 return Err(format!("could not publish {}: {e}", png_path.display()));
             }
-            paths.push(png_path.to_string_lossy().into_owned());
-        }
+            Ok(png_path.to_string_lossy().into_owned())
+        };
+
+        let workers = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1);
+        let paths = if views.len() <= 1 || workers <= 1 {
+            views.iter().map(render_one).collect::<Result<Vec<_>, _>>()?
+        } else {
+            // Render independent camera views concurrently across available CPU threads.
+            let next = std::sync::atomic::AtomicUsize::new(0);
+            let slots: Vec<std::sync::Mutex<Option<Result<String, String>>>> =
+                (0..views.len()).map(|_| std::sync::Mutex::new(None)).collect();
+            let n_threads = views.len().min(workers);
+            std::thread::scope(|s| {
+                for _ in 0..n_threads {
+                    s.spawn(|| loop {
+                        let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        if i >= views.len() { break; }
+                        *slots[i].lock().unwrap() = Some(render_one(&views[i]));
+                    });
+                }
+            });
+            slots
+                .into_iter()
+                .map(|slot| slot.into_inner().unwrap().unwrap())
+                .collect::<Result<Vec<_>, _>>()?
+        };
 
         Ok(json!({
             "paths": paths,

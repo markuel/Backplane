@@ -343,44 +343,64 @@ pub async fn commit_design(root: &str, body: &str, skip: &[String], push: bool, 
     if r.code != 0 { return Err("the project is not in a git repository".into()) }
     let top = r.out.trim().to_string();
     let _l = crate::files::snapshot::repo_lock(&top).await; // one hub git write at a time on a repository: the turn snapshots (#1163) use the same index
-    let r = git::run_ro(&top, &["symbolic-ref", "--short", "-q", "HEAD"]).await;
-    // a detached HEAD: never committed onto (as before); kept off the branch, the change is recorded on refs/backplane/design/detached
-    if (r.code != 0 || r.out.trim().is_empty()) && !off_branch { return Err("the main checkout is not on a branch".into()) }
-    let branch = if r.code != 0 || r.out.trim().is_empty() { "detached".to_string() } else { r.out.trim().to_string() };
-    // git names the checkout with its symlinks resolved (`--show-toplevel`): the held documents are compared as files, not spellings
-    let skip: Vec<String> = skip.iter().map(|d| same_file(d)).collect();
-    let skipped = |p: &str| { let abs = same_file(&format!("{top}/{p}")); skip.iter().any(|d| abs == *d || abs.starts_with(&format!("{d}.")) ) };
-    let files: Vec<String> = dirty_design(&top).await?.into_iter().filter(|p| !skipped(p)).collect();
-    if files.is_empty() { return Ok(Recorded::default()) }
-    // the board families this commit adds or removes, seen before it is made (usage counting: settings/telemetry_usage.rs)
-    let had_head = git::run_ro(&top, &["rev-parse", "-q", "--verify", "HEAD"]).await.code == 0;
-    let mut stems: Vec<String> = files.iter().filter_map(|p| p.strip_suffix(".kicad_pro").or_else(|| p.strip_suffix(".kicad_pcb")).map(str::to_string)).collect(); stems.sort(); stems.dedup();
-    let mut fams: Vec<Family> = vec![];
-    for st in stems {
-        let mut before = false; for ext in [".kicad_pro", ".kicad_pcb"] { if had_head && git::run_ro(&top, &["cat-file", "-e", &format!("HEAD:{st}{ext}")]).await.code == 0 { before = true } }
-        let now = [".kicad_pro", ".kicad_pcb"].iter().any(|ext| std::path::Path::new(&format!("{top}/{st}{ext}")).is_file());
-        fams.push((st, before, now));
-    }
-    let new_boards = new_board_families(&fams, had_head);
-    if off_branch {
-        let reference = crate::files::snapshot::design_ref(&branch);
-        let (t2, b2) = (top.clone(), body.to_string());
-        let rec = crate::files::snapshot::record_on_ref(&top, &reference, &files, |base, changed| async move { full_message(&describe(&t2, &base, &changed).await, &b2) }).await?;
-        let Some((commit, changed)) = rec else { return Ok(Recorded::default()) };
-        return Ok(Recorded { commit, files: changed, pushed: String::new(), new_boards, reference })
-    }
-    let base = if had_head { "HEAD".to_string() } else { String::new() };
-    let msg = full_message(&describe(&top, &base, &files).await, body);
-    let msg = msg.as_str();
-    let mut add = vec!["add", "-A", "--"]; add.extend(files.iter().map(String::as_str));
-    let r = git::run(&top, &add).await;
-    if r.code != 0 { return Err(format!("git add: {}", r.out.trim())) }
-    let mut ci = vec!["commit", "--only", "-q", "--no-verify", "-m", msg, "--"]; ci.extend(files.iter().map(String::as_str));
-    let r = git::run(&top, &ci).await;
-    if r.code != 0 { return Err(commit_refused(&r.out)) }
-    let commit = git::run_ro(&top, &["rev-parse", "--short", "HEAD"]).await.out.trim().to_string();
-    let pushed = if push { push_upstream(&top, &branch).await } else { String::new() };
-    Ok(Recorded { commit, files, pushed, new_boards, reference: String::new() })
+    git::with_safe(&top, async {
+        let r = git::run_ro(&top, &["symbolic-ref", "--short", "-q", "HEAD"]).await;
+        // a detached HEAD: never committed onto (as before); kept off the branch, the change is recorded on refs/backplane/design/detached
+        if (r.code != 0 || r.out.trim().is_empty()) && !off_branch { return Err("the main checkout is not on a branch".into()) }
+        let branch = if r.code != 0 || r.out.trim().is_empty() { "detached".to_string() } else { r.out.trim().to_string() };
+        // git names the checkout with its symlinks resolved (`--show-toplevel`): the held documents are compared as files, not spellings
+        let skip: Vec<String> = skip.iter().map(|d| same_file(d)).collect();
+        let skipped = |p: &str| { let abs = same_file(&format!("{top}/{p}")); skip.iter().any(|d| abs == *d || abs.starts_with(&format!("{d}.")) ) };
+        let files: Vec<String> = dirty_design(&top).await?.into_iter().filter(|p| !skipped(p)).collect();
+        if files.is_empty() { return Ok(Recorded::default()) }
+        // the board families this commit adds or removes, seen before it is made (usage counting: settings/telemetry_usage.rs)
+        let had_head = git::run_ro(&top, &["rev-parse", "-q", "--verify", "HEAD"]).await.code == 0;
+        let mut stems: Vec<String> = files.iter().filter_map(|p| p.strip_suffix(".kicad_pro").or_else(|| p.strip_suffix(".kicad_pcb")).map(str::to_string)).collect(); stems.sort(); stems.dedup();
+        let mut fams: Vec<Family> = vec![];
+        if !stems.is_empty() {
+            let mut before_flags = vec![false; stems.len()];
+            if had_head {
+                let mut input = String::new();
+                for st in &stems {
+                    input.push_str("HEAD:"); input.push_str(st); input.push_str(".kicad_pro\n");
+                    input.push_str("HEAD:"); input.push_str(st); input.push_str(".kicad_pcb\n");
+                }
+                let r = git::run_ro_in(&top, &["cat-file", "--batch-check"], input.as_bytes()).await;
+                if r.code == 0 {
+                    let lines: Vec<&str> = r.out.lines().collect();
+                    for (i, flag) in before_flags.iter_mut().enumerate() {
+                        let a = lines.get(i * 2).is_some_and(|l| !l.ends_with(" missing"));
+                        let b = lines.get(i * 2 + 1).is_some_and(|l| !l.ends_with(" missing"));
+                        *flag = a || b;
+                    }
+                }
+            }
+            for (st, before) in stems.into_iter().zip(before_flags) {
+                let now = [".kicad_pro", ".kicad_pcb"].iter().any(|ext| std::path::Path::new(&format!("{top}/{st}{ext}")).is_file());
+                fams.push((st, before, now));
+            }
+        }
+        let new_boards = new_board_families(&fams, had_head);
+        if off_branch {
+            let reference = crate::files::snapshot::design_ref(&branch);
+            let (t2, b2) = (top.clone(), body.to_string());
+            let rec = crate::files::snapshot::record_on_ref(&top, &reference, &files, |base, changed| async move { full_message(&describe(&t2, &base, &changed).await, &b2) }).await?;
+            let Some((commit, changed)) = rec else { return Ok(Recorded::default()) };
+            return Ok(Recorded { commit, files: changed, pushed: String::new(), new_boards, reference })
+        }
+        let base = if had_head { "HEAD".to_string() } else { String::new() };
+        let msg = full_message(&describe(&top, &base, &files).await, body);
+        let msg = msg.as_str();
+        let mut add = vec!["add", "-A", "--"]; add.extend(files.iter().map(String::as_str));
+        let r = git::run(&top, &add).await;
+        if r.code != 0 { return Err(format!("git add: {}", r.out.trim())) }
+        let mut ci = vec!["commit", "--only", "-q", "--no-verify", "-m", msg, "--"]; ci.extend(files.iter().map(String::as_str));
+        let r = git::run(&top, &ci).await;
+        if r.code != 0 { return Err(commit_refused(&r.out)) }
+        let commit = git::run_ro(&top, &["rev-parse", "--short", "HEAD"]).await.out.trim().to_string();
+        let pushed = if push { push_upstream(&top, &branch).await } else { String::new() };
+        Ok(Recorded { commit, files, pushed, new_boards, reference: String::new() })
+    }).await
 }
 /// The upstream (`origin/main`) of `branch` in the checkout at `top`, "" for none.
 async fn upstream(top: &str, branch: &str) -> String {

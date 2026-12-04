@@ -10,6 +10,7 @@ pub const SAFE: &str = include_str!("scripts/safe.sh");
 // (scripts/index_seed.sh stays in the tree for test/files/extract_scripts.py's equality check and files/snapshot.rs's own use;
 // the hub's snapshot seeds its index natively, `index_seed` below)
 const STEP: &str = include_str!("scripts/step.sh");
+#[allow(dead_code)]
 const REFS: &str = include_str!("scripts/refs.sh");
 const INIT: &str = include_str!("scripts/init.sh");
 const DIFF_CAP: &str = include_str!("scripts/diff_cap.sh");
@@ -228,6 +229,8 @@ pub fn carry_braces_on(windows: bool, script: &str, args: &[&str]) -> (String, V
 pub async fn run(cwd: &str, args: &[&str]) -> Ran { git_safe(cwd, args, &[], true).await }
 /// Git.run for git that only reads (rev-parse, status, for-each-ref, cat-file, ls-files, a diff between two refs).
 pub async fn run_ro(cwd: &str, args: &[&str]) -> Ran { git_safe(cwd, args, &[], false).await }
+/// `run_ro` with stdin fed whole (e.g. `cat-file --batch-check`).
+pub async fn run_ro_in(cwd: &str, args: &[&str], stdin: &[u8]) -> Ran { git_safe_in(cwd, args, &[], false, Some(stdin)).await }
 /// Git.run.idx: git with a private index file
 pub async fn run_idx(cwd: &str, idx: &str, args: &[&str]) -> Ran { git_safe_in(cwd, args, &[("GIT_INDEX_FILE", idx)], true, None).await }
 /// `run_idx` with the child's input fed whole (update-index --index-info's listing).
@@ -235,13 +238,76 @@ pub async fn run_idx_in(cwd: &str, idx: &str, args: &[&str], stdin: &[u8]) -> Ra
 /// `run` with more environment (an author, a private index): a write.
 pub async fn run_env(cwd: &str, args: &[&str], env: &[(&str, &str)]) -> Ran { git_safe(cwd, args, env, true).await }
 
+/// Locate the git dir and common dir for `cwd` without spawning `git`, and compute a content fingerprint
+/// of its local/worktree config files. Returns `None` if `cwd` is not in a standard git checkout or if
+/// any config file is large or uses `include`/`includeIf` (in which case we fall back to `git config`).
+fn local_config_fingerprint(cwd: &str) -> Option<(String, u64)> {
+    use std::path::{Path, PathBuf};
+    let mut dir = Path::new(cwd);
+    let git_entry = loop {
+        let cand = dir.join(".git");
+        if cand.exists() { break cand; }
+        dir = dir.parent()?;
+    };
+    let git_dir: PathBuf = if git_entry.is_dir() {
+        git_entry
+    } else {
+        let txt = std::fs::read_to_string(&git_entry).ok()?;
+        let rel = txt.lines().next()?.trim().strip_prefix("gitdir:")?.trim();
+        let p = Path::new(rel);
+        if p.is_absolute() { p.to_path_buf() } else { git_entry.parent()?.join(p) }
+    };
+    let common_dir: PathBuf = match std::fs::read_to_string(git_dir.join("commondir")) {
+        Ok(rel) => {
+            let p = Path::new(rel.trim());
+            if p.is_absolute() { p.to_path_buf() } else { git_dir.join(p) }
+        }
+        Err(_) => git_dir.clone(),
+    };
+    let mut files = vec![git_dir.join("config"), git_dir.join("config.worktree")];
+    if common_dir != git_dir {
+        files.push(common_dir.join("config"));
+    }
+    let mut h: u64 = 0xcbf29ce484222325;
+    for f in files {
+        match std::fs::read(&f) {
+            Ok(bytes) => {
+                if bytes.len() > 65_536 { return None; }
+                // Bail out to live `git config` when `[include]` / `[includeIf]` may pull external filter keys.
+                let lower = String::from_utf8_lossy(&bytes).to_ascii_lowercase();
+                if lower.contains("[include") || lower.contains("path =") { return None; }
+                for b in bytes { h = (h ^ b as u64).wrapping_mul(0x100000001b3); }
+                h = (h ^ 0xff).wrapping_mul(0x100000001b3);
+            }
+            Err(_) => {
+                h = (h ^ 0xfe).wrapping_mul(0x100000001b3);
+            }
+        }
+    }
+    Some((git_dir.to_string_lossy().into_owned(), h))
+}
+
+static SAFE_ENV_CACHE: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<String, (u64, Vec<(String, String)>)>>> = std::sync::OnceLock::new();
+
 /// `bp_safe` (scripts/safe.sh) in Rust: the repository's own filters (`filter.*.clean|smudge|process` set in its local or worktree config, an
 /// includeIf'd file there too) blanked for this one git, as GIT_CONFIG_KEY_n/VALUE_n after the hub's own (GIT_ENV), so no command of the
 /// repository's runs and what git stores or writes out is the files as they are. git is then started directly: through sh each call was
-/// bp-sh, sh, git config, awk and git (Windows: 6 to 10 s a turn's snapshot under load, Nov 19), now git config and git.
+/// bp-sh, sh, git config, awk and git (Windows: 6 to 10 s a turn's snapshot under load, Nov 19), now cached per local git config content.
 pub async fn safe_env(cwd: &str) -> Vec<(String, String)> {
+    let fp = local_config_fingerprint(cwd);
+    if let Some((ref key, hash)) = fp {
+        if let Some((h, env)) = SAFE_ENV_CACHE.get_or_init(Default::default).lock().unwrap().get(key) {
+            if *h == hash { return env.clone() }
+        }
+    }
     let r = proc_ro("git", &["config", "--show-scope", "--name-only", "--get-regexp", "^filter[.].*[.](clean|smudge|process)$"], cwd, &[]).await;
-    safe_env_of(if r.code == 0 { &r.out } else { "" })
+    let env = safe_env_of(if r.code == 0 { &r.out } else { "" });
+    if let Some((key, hash)) = fp {
+        let mut cache = SAFE_ENV_CACHE.get_or_init(Default::default).lock().unwrap();
+        if cache.len() >= 64 && !cache.contains_key(&key) { cache.clear(); }
+        cache.insert(key, (hash, env.clone()));
+    }
+    env
 }
 /// `safe_env` from what `git config --show-scope --name-only --get-regexp` printed (`<scope>\t<key>` a line; anything else ignored, as
 /// safe.sh's awk does): the keys of the local and worktree scopes, each blanked, numbered after GIT_ENV's.
@@ -394,17 +460,129 @@ pub async fn checkpoint_revert(cwd: &str, thread: &str, n: u64) -> String {
 /// Git.step.capture: a step of the thread's KiCad files ("" when nothing changed); `reg` is the hub's history.trusted file.
 pub async fn step_capture(cwd: &str, thread: &str, reg: &str) -> String {
     if !super::threadpath::absolute(cwd) { return String::new() } let r = sh(STEP, &[cwd, &b64url(thread), reg], "/", &[]).await; if r.code == 0 { r.out } else { String::new() } }
+/// Native helper for `refs` / `repo_dirs`: resolves `(git_common_dir, toplevel, is_git_repo)` directly via `git`
+/// without spawning `sh.exe` or `awk`.
+async fn resolve_repo_dirs(cwd: &str) -> Option<(String, String, bool)> {
+    use std::path::{Component, Path, PathBuf};
+    if !Path::new(cwd).is_dir() { return None }
+    let norm = |p: &Path| -> String {
+        let mut out = PathBuf::new();
+        for c in p.components() {
+            match c {
+                Component::CurDir => {}
+                Component::ParentDir => { out.pop(); }
+                other => out.push(other.as_os_str()),
+            }
+        }
+        let s = out.to_string_lossy().into_owned();
+        if cfg!(windows) {
+            let s = s.strip_prefix(r"\\?\UNC\").map(|r| format!(r"\\{r}")).unwrap_or_else(|| s.strip_prefix(r"\\?\").unwrap_or(&s).to_string());
+            s.replace('\\', "/")
+        } else {
+            s
+        }
+    };
+    let r = proc_ro("git", &["rev-parse", "--show-toplevel", "--git-common-dir", "--show-cdup"], cwd, &[]).await;
+    if r.code == 0 {
+        let mut ls = r.out.lines();
+        let mut top = ls.next().unwrap_or("").trim().to_string();
+        let common_raw = ls.next().unwrap_or("").trim();
+        let cdup = ls.next().unwrap_or("").trim();
+        if !top.is_empty() && !common_raw.is_empty() {
+            // Preserve symlinked Unix paths (e.g. macOS `/var/...` vs `/private/var/...`) as `refs.sh` did.
+            if top.starts_with('/') {
+                let lt = norm(&Path::new(cwd).join(cdup));
+                if lt != top {
+                    if let (Ok(a), Ok(b)) = (std::fs::canonicalize(&lt), std::fs::canonicalize(&top)) {
+                        if a == b { top = lt; }
+                    }
+                }
+            }
+            let gd_path = if Path::new(common_raw).is_absolute() {
+                PathBuf::from(common_raw)
+            } else {
+                Path::new(cwd).join(common_raw)
+            };
+            let gd = std::fs::canonicalize(&gd_path).map(|p| norm(&p)).unwrap_or_else(|_| norm(&gd_path));
+            return Some((gd, top, true));
+        }
+    }
+    let top = std::fs::canonicalize(cwd).map(|p| norm(&p)).unwrap_or_else(|_| norm(Path::new(cwd)));
+    Some((format!("{top}/.backplane/history.git"), top, false))
+}
+
 /// Git.refs: what a file may be compared with (git dir, top, then `kind\tlabel\tcommit` lines). A pure read: killed with its future, so a
 /// caller's timeout (history.steps, #1110) leaves no git running.
 pub async fn refs(cwd: &str, thread: &str) -> String {
-    if !super::threadpath::absolute(cwd) { return String::new() } let r = sh_read(REFS, &[cwd, &b64url(thread)], "/", &[]).await; if r.code == 0 { r.out } else { String::new() } }
-/// Just the git dir and top lines of `refs.sh` (`history.steps` needs only those, not branches/tags/log).
+    if !super::threadpath::absolute(cwd) { return String::new() }
+    let Some((gd, top, is_repo)) = resolve_repo_dirs(cwd).await else { return String::new() };
+    let mut out = format!("{gd}\n{top}\n");
+    if !is_repo { return out }
+    let name = b64url(thread);
+    let h = proc_ro("git", &["rev-parse", "-q", "--verify", "HEAD"], cwd, &[]).await;
+    let head = if h.code == 0 { h.out.trim().to_string() } else { String::new() };
+    if !head.is_empty() {
+        out.push_str(&format!("head\tHEAD\t{head}\n"));
+        for b in ["origin/HEAD", "origin/main", "origin/master", "main", "master"] {
+            let mb = proc_ro("git", &["merge-base", "HEAD", b], cwd, &[]).await;
+            if mb.code != 0 { continue }
+            let m = mb.out.trim();
+            if !m.is_empty() && m != head {
+                let ab = proc_ro("git", &["rev-parse", "--abbrev-ref", b], cwd, &[]).await;
+                let label = if ab.code == 0 && !ab.out.trim().is_empty() { ab.out.trim() } else { b };
+                out.push_str(&format!("base\t{label}\t{m}\n"));
+            }
+            break;
+        }
+    }
+    let turn_prefix = format!("refs/backplane/checkpoints/{name}/turn/");
+    let snap_prefix = format!("refs/backplane/snapshots/{name}/");
+    // Run the 5 independent read-only git queries concurrently.
+    let (branches, tags, commits, turns, snaps) = tokio::join!(
+        proc_ro("git", &["for-each-ref", "--sort=-committerdate", "--count=40", "--format=branch%09%(refname:short)%09%(objectname)", "refs/heads", "refs/remotes"], cwd, &[]),
+        proc_ro("git", &["for-each-ref", "--sort=-creatordate", "--count=40", "--format=tag%09%(refname:short)%09%(if)%(*objectname)%(then)%(*objectname)%(else)%(objectname)%(end)", "refs/tags"], cwd, &[]),
+        proc_ro("git", &["log", "-n", "40", "--format=commit%x09%h %s%x09%H", "--", "*.kicad_[ps]c[bh]"], cwd, &[]),
+        proc_ro("git", &["for-each-ref", "--sort=-committerdate", "--format=turn%09%(refname)%09%(objectname)", &turn_prefix], cwd, &[]),
+        proc_ro("git", &["for-each-ref", "--sort=-committerdate", "--count=40", "--format=snap%09%(refname)%09%(objectname)", &snap_prefix], cwd, &[]),
+    );
+    for r in [&branches, &tags, &commits, &turns] {
+        if r.code == 0 { out.push_str(&r.out); }
+    }
+    if snaps.code == 0 {
+        for line in snaps.out.lines() {
+            let mut cols = line.split('\t');
+            let _ = cols.next();
+            if let Some(refname) = cols.next() {
+                if let Some(tail) = refname.rsplit('/').next() {
+                    if !tail.is_empty() && tail.bytes().all(|b| b.is_ascii_digit()) {
+                        out.push_str(line);
+                        out.push('\n');
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+/// Just the git dir and top lines of `refs` (`history.steps` needs only those, not branches/tags/log).
 pub async fn repo_dirs(cwd: &str) -> String {
-    if !super::threadpath::absolute(cwd) { return String::new() } let r = sh_read(REFS, &[cwd, "", "--dirs"], "/", &[]).await; if r.code == 0 { r.out } else { String::new() }
+    if !super::threadpath::absolute(cwd) { return String::new() }
+    match resolve_repo_dirs(cwd).await {
+        Some((gd, top, _)) => format!("{gd}\n{top}\n"),
+        None => String::new(),
+    }
 }
 /// Git.show: a file as a commit has it (`git --git-dir G show OBJ`), None when it is not there.
 pub async fn show(gitdir: &str, obj: &str) -> Option<Vec<u8>> {
-    let o = crate::proc::tokio_cmd(crate::proc::Kind::Local, "sh").args(["-c", "exec 2>/dev/null; git --git-dir=\"$1\" show \"$2\"", "sh", gitdir, obj]).current_dir("/").stdin(std::process::Stdio::null()).envs(GIT_ENV.iter().copied()).kill_on_drop(true).output().await.ok()?; // a pure read: killed with its future
+    let o = crate::proc::tokio_cmd(crate::proc::Kind::Local, "git")
+        .args(["--git-dir", gitdir, "show", obj])
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .envs(GIT_ENV.iter().copied())
+        .kill_on_drop(true)
+        .output()
+        .await
+        .ok()?; // a pure read: killed with its future
     if o.status.success() { Some(o.stdout) } else { None }
 }
 
@@ -413,7 +591,7 @@ pub fn last_line(s: &str) -> String { s.lines().map(str::trim).filter(|l| !l.is_
 fn label(name: &str, r: Result<String, String>) -> Result<String, String> { r.map_err(|e| format!("error: {name}: {}", e.strip_prefix("error: ").unwrap_or(&e))) }
 /// Network commands (push, gh) are refused on a hub running on a copied log, as P.Proc.run does.
 fn copy_refused() -> bool { std::env::var("BACKPLANE_COPY").as_deref() == Ok("1") }
-const QUIET: [(&str, &str); 3] = [("GH_PROMPT_DISABLED", "1"), ("GH_NO_UPDATE_NOTIFIER", "1"), ("GIT_TERMINAL_PROMPT", "0")];
+const QUIET: [(&str, &str); 4] = [("GH_PROMPT_DISABLED", "1"), ("GH_NO_UPDATE_NOTIFIER", "1"), ("GIT_TERMINAL_PROMPT", "0"), ("GCM_INTERACTIVE", "never")];
 /// GhRun.plain: the command as it is, without prompts. (The several-accounts choice of core/gh, GhRun.try, is not ported: it
 /// only acts when `gh auth status` lists two or more accounts for the remote's host.)
 pub async fn plain(cwd: &str, cmd: &str, args: &[&str]) -> Ran { if copy_refused() { return Ran { code: 126, out: format!("refused: {cmd} on a copy of a log") } } proc(cmd, args, cwd, &QUIET).await }

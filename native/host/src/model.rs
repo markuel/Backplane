@@ -179,10 +179,10 @@ impl Model {
         Ok(m)
     }
     fn path(store: &Store) -> std::path::PathBuf { crate::ckpt::dir(store.path()).join("model.bin") }
-    /// File: a JSON header line {v, lines, fp, next_ord, meta, all, own:[[thread, n]...], sent:[...]}, `meta` bytes of JSON (threads, projects, settings),
-    /// then `all` as u32 LE, then every own and sent entry as (seq, ord) u32 LE pairs, in the header's order.
-    pub fn save(&self, store: &Store) -> Result<bool> {
-        if self.lines as usize != store.len() || !self.dead.is_empty() { return Ok(false) } // a write is between the log and the model: the next round
+    /// Serialize the checkpoint bytes in memory (under the `Model` lock) so `write_save` can write and
+    /// `fsync` to disk without holding `hub.model`.
+    pub fn prepare_save(&self, store: &Store) -> Result<Option<(std::path::PathBuf, Vec<u8>, Vec<u8>, Vec<u8>)>> {
+        if self.lines as usize != store.len() || !self.dead.is_empty() { return Ok(None) } // a write is between the log and the model: the next round
         let meta = serde_json::to_vec(&json!({"threads": self.threads, "projects": self.projects, "settings": self.settings}))?;
         let mut own: Vec<(&String, &Vec<Ent>)> = self.own.iter().collect(); own.sort_by(|a, b| a.0.cmp(b.0));
         let mut sent: Vec<(&String, &Vec<Ent>)> = self.sent.iter().collect(); sent.sort_by(|a, b| a.0.cmp(b.0));
@@ -192,7 +192,18 @@ impl Model {
         for s in &self.all { bin.extend(s.to_le_bytes()); }
         for (_, v) in own.iter().chain(sent.iter()) { for e in v.iter() { bin.extend(e.seq.to_le_bytes()); bin.extend(e.ord.to_le_bytes()); } }
         let mut header: Value = serde_json::from_slice(&header)?; header["sum"] = json!(crate::ckpt::fnv(&[&meta[..], &bin[..]].concat())); let header = serde_json::to_vec(&header)?;
-        crate::ckpt::write_atomic(&Self::path(store), &[&header, b"\n", &meta, &bin])?;
+        Ok(Some((Self::path(store), header, meta, bin)))
+    }
+    /// Write and `fsync` a prepared checkpoint payload without holding the `Model` lock.
+    pub fn write_save((path, header, meta, bin): (std::path::PathBuf, Vec<u8>, Vec<u8>, Vec<u8>)) -> Result<()> {
+        crate::ckpt::write_atomic(&path, &[&header, b"\n", &meta, &bin])?;
+        Ok(())
+    }
+    /// File: a JSON header line {v, lines, fp, next_ord, meta, all, own:[[thread, n]...], sent:[...]}, `meta` bytes of JSON (threads, projects, settings),
+    /// then `all` as u32 LE, then every own and sent entry as (seq, ord) u32 LE pairs, in the header's order.
+    pub fn save(&self, store: &Store) -> Result<bool> {
+        let Some(prepared) = self.prepare_save(store)? else { return Ok(false) };
+        Self::write_save(prepared)?;
         Ok(true)
     }
     fn load(store: &Store) -> Option<Model> {

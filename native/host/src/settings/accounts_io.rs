@@ -1495,29 +1495,31 @@ impl Accounts {
         if due("default-claude") && std::env::var_os("ANTHROPIC_API_KEY").is_some() {
             self.inner.lock().unwrap().refresh_at.insert("default-claude".into(), now);
             say("claude", json!({"state":"unknown","reason":"ANTHROPIC_API_KEY is set: Claude Code uses that key, not a sign-in"}));
-        } else if due("default-claude") && (self.resolve)("claude").is_ok() {
+        } else if due("default-claude") {
             self.inner.lock().unwrap().refresh_at.insert("default-claude".into(), now);
-            match self.cli(None, "claude", &["auth", "status"]).await {
-                Ok((0, data)) if data["loggedIn"] == true && data["authMethod"] == "claude.ai" => {
-                    let org = claude_org(&data);
-                    let who = login_of(&data["email"], &data["subscriptionType"], data["accountUuid"].as_str().or(data["userId"].as_str()), org);
-                    say("claude", who);
-                    use sha2::{Digest, Sha256};
-                    let ident = hex::encode(Sha256::digest(json!([data["email"], data["accountUuid"].as_str().or(data["userId"].as_str()), org]).to_string().as_bytes()));
-                    { let mut g = self.inner.lock().unwrap(); if g.default_identity != ident { g.default_allowance = None } g.default_identity = ident; }
-                    match self.claude_usage(None).await {
-                        Ok(u) => { let n = now_s(); let mut g = self.inner.lock().unwrap(); g.default_allowance = Some(u.allowance(n, &label(data["email"].as_str().unwrap_or("")))); g.revision += 1; }
-                        Err(reason) => { let mut g = self.inner.lock().unwrap(); self.refresh_at_retry(&mut g); if g.default_allowance.as_ref().map_or(true, |a| a["state"] != "ok") { g.default_allowance = Some(json!({"provider":"claude","state":"unavailable","at":0,"attempted_at":now,"source":"claude-cli-usage","reason":reason,"windows":[]})); g.revision += 1; } }
+            if (self.resolve)("claude").is_ok() {
+                match self.cli(None, "claude", &["auth", "status"]).await {
+                    Ok((0, data)) if data["loggedIn"] == true && data["authMethod"] == "claude.ai" => {
+                        let org = claude_org(&data);
+                        let who = login_of(&data["email"], &data["subscriptionType"], data["accountUuid"].as_str().or(data["userId"].as_str()), org);
+                        say("claude", who);
+                        use sha2::{Digest, Sha256};
+                        let ident = hex::encode(Sha256::digest(json!([data["email"], data["accountUuid"].as_str().or(data["userId"].as_str()), org]).to_string().as_bytes()));
+                        { let mut g = self.inner.lock().unwrap(); if g.default_identity != ident { g.default_allowance = None } g.default_identity = ident; }
+                        match self.claude_usage(None).await {
+                            Ok(u) => { let n = now_s(); let mut g = self.inner.lock().unwrap(); g.default_allowance = Some(u.allowance(n, &label(data["email"].as_str().unwrap_or("")))); g.revision += 1; }
+                            Err(reason) => { let mut g = self.inner.lock().unwrap(); self.refresh_at_retry(&mut g); if g.default_allowance.as_ref().map_or(true, |a| a["state"] != "ok") { g.default_allowance = Some(json!({"provider":"claude","state":"unavailable","at":0,"attempted_at":now,"source":"claude-cli-usage","reason":reason,"windows":[]})); g.revision += 1; } }
+                        }
                     }
-                }
-                r => {
-                    // signed in some other way (a Console key), signed out, or no answer: said plainly, never a guess at who
-                    say("claude", match &r {
-                        Ok((_, d)) if d["loggedIn"] == true => json!({"state":"unknown","reason":"Claude Code is signed in without a subscription (a Console or API key): it does not say whose","email":label(d["email"].as_str().unwrap_or(""))}),
-                        Ok((_, d)) if d["loggedIn"] == false => json!({"state":"signed-out"}),
-                        _ => json!({"state":"unknown","reason":"Claude Code did not say who is signed in"}),
-                    });
-                    let mut g = self.inner.lock().unwrap(); g.default_identity.clear(); g.default_allowance = Some(json!({"provider":"claude","state":"unavailable","at":0,"attempted_at":now,"source":"claude-cli-usage","windows":[]})); g.revision += 1;
+                    r => {
+                        // signed in some other way (a Console key), signed out, or no answer: said plainly, never a guess at who
+                        say("claude", match &r {
+                            Ok((_, d)) if d["loggedIn"] == true => json!({"state":"unknown","reason":"Claude Code is signed in without a subscription (a Console or API key): it does not say whose","email":label(d["email"].as_str().unwrap_or(""))}),
+                            Ok((_, d)) if d["loggedIn"] == false => json!({"state":"signed-out"}),
+                            _ => json!({"state":"unknown","reason":"Claude Code did not say who is signed in"}),
+                        });
+                        let mut g = self.inner.lock().unwrap(); g.default_identity.clear(); g.default_allowance = Some(json!({"provider":"claude","state":"unavailable","at":0,"attempted_at":now,"source":"claude-cli-usage","windows":[]})); g.revision += 1;
+                    }
                 }
             }
         }

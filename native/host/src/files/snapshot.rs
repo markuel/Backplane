@@ -199,10 +199,33 @@ async fn work_tree(top: &str, tag: &str) -> Result<(String, Vec<String>), String
     }
     ok(g(top, Some(&idx), &["add", "-A", "--", "."]).await, "add").map_err(fail)?;
     let big = big_files(top).await;
-    let has_head = git::run_ro(top, &["rev-parse", "-q", "--verify", "HEAD"]).await.code == 0;
-    for p in &big {
-        let in_head = has_head && git::run_ro(top, &["cat-file", "-e", &format!("HEAD:{p}")]).await.code == 0;
-        if in_head { let _ = g(top, Some(&idx), &["reset", "-q", "HEAD", "--", p]).await; } else { let _ = g(top, Some(&idx), &["rm", "-q", "--cached", "--ignore-unmatch", "--", p]).await; }
+    if !big.is_empty() {
+        let has_head = git::run_ro(top, &["rev-parse", "-q", "--verify", "HEAD"]).await.code == 0;
+        let mut in_head_list: Vec<&str> = Vec::new();
+        let mut untracked_list: Vec<&str> = Vec::new();
+        if has_head {
+            // Check all oversized files in a single `git cat-file --batch-check` instead of spawning git per file.
+            let mut input = String::new();
+            for p in &big { input.push_str("HEAD:"); input.push_str(p); input.push('\n'); }
+            let r = git::run_ro_in(top, &["cat-file", "--batch-check"], input.as_bytes()).await;
+            let lines: Vec<&str> = r.out.lines().collect();
+            for (i, p) in big.iter().enumerate() {
+                let exists = r.code == 0 && lines.get(i).is_some_and(|l| !l.ends_with(" missing"));
+                if exists { in_head_list.push(p.as_str()); } else { untracked_list.push(p.as_str()); }
+            }
+        } else {
+            untracked_list.extend(big.iter().map(String::as_str));
+        }
+        for chunk in in_head_list.chunks(200) {
+            let mut args = vec!["reset", "-q", "HEAD", "--"];
+            args.extend_from_slice(chunk);
+            let _ = g(top, Some(&idx), &args).await;
+        }
+        for chunk in untracked_list.chunks(200) {
+            let mut args = vec!["rm", "-q", "--cached", "--ignore-unmatch", "--"];
+            args.extend_from_slice(chunk);
+            let _ = g(top, Some(&idx), &args).await;
+        }
     }
     let tree = ok(g(top, Some(&idx), &["write-tree"]).await, "write-tree");
     if !keep { let _ = std::fs::remove_file(&idx); }
@@ -294,26 +317,28 @@ pub struct Restored { pub to: String, pub saved: String, pub commit: String, pub
 /// else on that ref, the person's branch untouched. Nothing is lost either way: the state before the restore is a commit too.
 pub async fn restore(top: &str, thread: &str, to_ref: &str, what: &str, off_branch: bool) -> Result<Restored, String> {
     if crate::copy::on() { return Err("a hub on a copy restores nothing".into()) }
-    let to = ok(git::run_ro(top, &["rev-parse", "--verify", &format!("{to_ref}^{{commit}}")]).await, "rev-parse")?;
-    let before = snapshot(top, thread, &format!("{to_ref}-before-restore"), &format!("Backplane: snapshot before restoring {what}"), off_branch).await
-        .map_err(|e| format!("not restored: the current state could not be snapshotted first ({e})"))?;
-    let removed = {
-        let _l = repo_lock(top).await;
-        let now = files_of(top, &before.reference).await?;
-        let want = files_of(top, &to).await?;
-        let gd = ok(git::run_ro(top, &["rev-parse", "--absolute-git-dir"]).await, "rev-parse")?;
-        let idx = format!("{gd}/backplane-restore-{}.index", git::b64url(thread));
-        let rt = g(top, Some(&idx), &["read-tree", &to]).await;
-        let co = if rt.code == 0 { g(top, Some(&idx), &["checkout-index", "-a", "-f"]).await } else { rt };
-        let _ = std::fs::remove_file(&idx);
-        ok(co, "checkout-index")?;
-        let gone: Vec<&String> = now.difference(&want).collect();
-        for p in &gone { let _ = std::fs::remove_file(Path::new(top).join(p)); }
-        for p in &gone { let mut d = Path::new(top).join(p); while d.pop() && d != Path::new(top) { if std::fs::remove_dir(&d).is_err() { break } } }
-        gone.len()
-    };
-    let after = snapshot(top, thread, &format!("{to_ref}-restored"), &format!("Backplane: restore {what}"), off_branch).await?;
-    Ok(Restored { to: short(top, &to).await, saved: before.commit, commit: after.commit, removed })
+    git::with_safe(top, async {
+        let to = ok(git::run_ro(top, &["rev-parse", "--verify", &format!("{to_ref}^{{commit}}")]).await, "rev-parse")?;
+        let before = snapshot(top, thread, &format!("{to_ref}-before-restore"), &format!("Backplane: snapshot before restoring {what}"), off_branch).await
+            .map_err(|e| format!("not restored: the current state could not be snapshotted first ({e})"))?;
+        let removed = {
+            let _l = repo_lock(top).await;
+            let now = files_of(top, &before.reference).await?;
+            let want = files_of(top, &to).await?;
+            let gd = ok(git::run_ro(top, &["rev-parse", "--absolute-git-dir"]).await, "rev-parse")?;
+            let idx = format!("{gd}/backplane-restore-{}.index", git::b64url(thread));
+            let rt = g(top, Some(&idx), &["read-tree", &to]).await;
+            let co = if rt.code == 0 { g(top, Some(&idx), &["checkout-index", "-a", "-f"]).await } else { rt };
+            let _ = std::fs::remove_file(&idx);
+            ok(co, "checkout-index")?;
+            let gone: Vec<&String> = now.difference(&want).collect();
+            for p in &gone { let _ = std::fs::remove_file(Path::new(top).join(p)); }
+            for p in &gone { let mut d = Path::new(top).join(p); while d.pop() && d != Path::new(top) { if std::fs::remove_dir(&d).is_err() { break } } }
+            gone.len()
+        };
+        let after = snapshot(top, thread, &format!("{to_ref}-restored"), &format!("Backplane: restore {what}"), off_branch).await?;
+        Ok(Restored { to: short(top, &to).await, saved: before.commit, commit: after.commit, removed })
+    }).await
 }
 
 /// git as the repository's own identity (`mine`), else as Backplane; the safe environment either way.
@@ -329,31 +354,33 @@ async fn as_who(top: &str, mine: bool, args: &[&str]) -> Ran { if mine { git::ru
 pub async fn record_on_ref<F, Fut>(top: &str, reference: &str, files: &[String], msg: F) -> Result<Option<(String, Vec<String>)>, String>
 where F: FnOnce(String, Vec<String>) -> Fut, Fut: std::future::Future<Output = String> {
     if crate::copy::on() { return Err("a hub on a copy records no commits".into()) }
-    let head = git::run_ro(top, &["rev-parse", "-q", "--verify", "HEAD^{commit}"]).await.out.trim().to_string();
-    let tip = git::run_ro(top, &["rev-parse", "-q", "--verify", &format!("{reference}^{{commit}}")]).await.out.trim().to_string();
-    let on_tip = !tip.is_empty() && (head.is_empty() || git::run_ro(top, &["merge-base", "--is-ancestor", &head, &tip]).await.code == 0);
-    let base = if on_tip { tip.clone() } else { head.clone() };
-    let gd = ok(git::run_ro(top, &["rev-parse", "--absolute-git-dir"]).await, "rev-parse")?;
-    let idx = format!("{gd}/backplane-design.index");
-    let _ = std::fs::remove_file(&idx);
-    let seeded = if base.is_empty() { g(top, Some(&idx), &["read-tree", "--empty"]).await } else { g(top, Some(&idx), &["read-tree", &base]).await };
-    let mut add = vec!["add", "-A", "--"]; add.extend(files.iter().map(String::as_str));
-    let added = if seeded.code == 0 { g(top, Some(&idx), &add).await } else { seeded };
-    let tree = if added.code == 0 { ok(g(top, Some(&idx), &["write-tree"]).await, "write-tree") } else { ok(added, "add") };
-    let _ = std::fs::remove_file(&idx);
-    let tree = tree?;
-    if !base.is_empty() && git::run_ro(top, &["rev-parse", &format!("{base}^{{tree}}")]).await.out.trim() == tree { return Ok(None) }
-    let d = if base.is_empty() { git::run_ro(top, &["ls-tree", "-r", "-z", "--name-only", &tree]).await } else { git::run_ro(top, &["diff-tree", "-r", "-z", "--name-only", &base, &tree]).await };
-    let changed: Vec<String> = d.out.split('\0').filter(|p| !p.is_empty()).map(str::to_string).collect();
-    let msg = msg(base.clone(), changed.clone()).await; let msg = msg.as_str();
-    let mut a = vec!["commit-tree", "--no-gpg-sign", "-m", msg, tree.as_str()];
-    if !base.is_empty() { a.extend(["-p", base.as_str()]) }
-    if !on_tip && !tip.is_empty() { a.extend(["-p", tip.as_str()]) }
-    let mine = git::run_ro(top, &["var", "GIT_COMMITTER_IDENT"]).await.code == 0 && git::run_ro(top, &["var", "GIT_AUTHOR_IDENT"]).await.code == 0;
-    let c = ok(as_who(top, mine, &a).await, "commit-tree")?;
-    let mut u = vec!["update-ref", "--create-reflog", "-m", msg.lines().next().unwrap_or(msg), reference, c.as_str()]; if !tip.is_empty() { u.push(tip.as_str()) }
-    ok(as_who(top, mine, &u).await, "update-ref")?;
-    Ok(Some((short(top, &c).await, changed)))
+    git::with_safe(top, async {
+        let head = git::run_ro(top, &["rev-parse", "-q", "--verify", "HEAD^{commit}"]).await.out.trim().to_string();
+        let tip = git::run_ro(top, &["rev-parse", "-q", "--verify", &format!("{reference}^{{commit}}")]).await.out.trim().to_string();
+        let on_tip = !tip.is_empty() && (head.is_empty() || git::run_ro(top, &["merge-base", "--is-ancestor", &head, &tip]).await.code == 0);
+        let base = if on_tip { tip.clone() } else { head.clone() };
+        let gd = ok(git::run_ro(top, &["rev-parse", "--absolute-git-dir"]).await, "rev-parse")?;
+        let idx = format!("{gd}/backplane-design.index");
+        let _ = std::fs::remove_file(&idx);
+        let seeded = if base.is_empty() { g(top, Some(&idx), &["read-tree", "--empty"]).await } else { g(top, Some(&idx), &["read-tree", &base]).await };
+        let mut add = vec!["add", "-A", "--"]; add.extend(files.iter().map(String::as_str));
+        let added = if seeded.code == 0 { g(top, Some(&idx), &add).await } else { seeded };
+        let tree = if added.code == 0 { ok(g(top, Some(&idx), &["write-tree"]).await, "write-tree") } else { ok(added, "add") };
+        let _ = std::fs::remove_file(&idx);
+        let tree = tree?;
+        if !base.is_empty() && git::run_ro(top, &["rev-parse", &format!("{base}^{{tree}}")]).await.out.trim() == tree { return Ok(None) }
+        let d = if base.is_empty() { git::run_ro(top, &["ls-tree", "-r", "-z", "--name-only", &tree]).await } else { git::run_ro(top, &["diff-tree", "-r", "-z", "--name-only", &base, &tree]).await };
+        let changed: Vec<String> = d.out.split('\0').filter(|p| !p.is_empty()).map(str::to_string).collect();
+        let msg = msg(base.clone(), changed.clone()).await; let msg = msg.as_str();
+        let mut a = vec!["commit-tree", "--no-gpg-sign", "-m", msg, tree.as_str()];
+        if !base.is_empty() { a.extend(["-p", base.as_str()]) }
+        if !on_tip && !tip.is_empty() { a.extend(["-p", tip.as_str()]) }
+        let mine = git::run_ro(top, &["var", "GIT_COMMITTER_IDENT"]).await.code == 0 && git::run_ro(top, &["var", "GIT_AUTHOR_IDENT"]).await.code == 0;
+        let c = ok(as_who(top, mine, &a).await, "commit-tree")?;
+        let mut u = vec!["update-ref", "--create-reflog", "-m", msg.lines().next().unwrap_or(msg), reference, c.as_str()]; if !tip.is_empty() { u.push(tip.as_str()) }
+        ok(as_who(top, mine, &u).await, "update-ref")?;
+        Ok(Some((short(top, &c).await, changed)))
+    }).await
 }
 
 /// Whether a request is plainly a review (files/reviewask.rs, #1305): such a turn runs with the design files read-only.

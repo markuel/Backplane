@@ -32,6 +32,7 @@ pub fn poll() -> usize {
 pub fn start(hub: Arc<Hub>) {
     tokio::spawn(async move {
         let mut tick = tokio::time::interval(Duration::from_millis(400));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop { tick.tick().await; if WATCHED.lock().unwrap().is_empty() { continue } if tokio::task::spawn_blocking(poll).await.unwrap_or(0) > 0 { hub.bump_views(); } }
     });
 }

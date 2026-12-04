@@ -17,20 +17,23 @@ impl Agents {
 
     async fn same_project(&self, a: &str, b: &str) -> bool { if crate::net::far::is(a) { return true } /* a thread of another of the owner's machines (net/rpc.rs vouched for the link) */ if let Some(m) = self.mailroom() { if let Some(v) = m.reach(a, b).await { return v } } let w = self.world().await; match (w.threads.get(a), w.threads.get(b)) { (Some(x), Some(y)) => !y.deleted && x.project == y.project, _ => false } }
 
-    /// Mcp.phase: approval > input > by the turn (tasks and owned work are not ported).
-    async fn phase(&self, th: &str, turn: &str, pending: u64) -> &'static str {
-        let w = self.world().await; let on = |k: &str| w.asks.values().any(|a| a.thread == th && a.kind == k); let busy = w.work(th).0;
-        if pending > 0 || on("approval") { "approval" } else if on("input") || on("plan") || on("browser") { "input" }
-        else { match turn { "running" => "working", "failed" => "failed", _ if busy > 0 => "monitoring", "completed" => "complete", "interrupted" => "stopped", _ => "idle" } }
+    /// Build a thread's JSON view from an already-borrowed `ThreadMeta` and `World` without re-locking.
+    fn thread_json_with(id: &str, t: &crate::model::ThreadMeta, w: &super::world::World) -> Value {
+        let on = |k: &str| w.asks.values().any(|a| a.thread == id && a.kind == k);
+        let (busy, titles) = w.work(id);
+        let phase = if t.pending > 0 || on("approval") { "approval" }
+            else if on("input") || on("plan") || on("browser") { "input" }
+            else { match t.turn.as_str() { "running" => "working", "failed" => "failed", _ if busy > 0 => "monitoring", "completed" => "complete", "interrupted" => "stopped", _ => "idle" } };
+        let p = w.tree_raw(id); // Tree.raw: a link to a live thread of the same project, never to itself
+        let parent = if !p.is_empty() && p != id && w.threads.get(&p).map_or(false, |x| !x.deleted && x.project == t.project) && w.threads.get(id).map_or(false, |x| !x.deleted) { p } else { String::new() };
+        let model = w.threads.get(id).map_or(t.model.clone(), |x| x.model.clone()); // the model as the agents run it: a model picked alone is a ModesSet, which the hub's model does not fold
+        json!({"id":id,"project":t.project,"title":t.title,"provider":t.provider,"model":model,"turn":t.turn,"activity":t.activity,"parent":parent,"phase":phase,"waiting":busy,"work":titles})
     }
     /// Mcp.thread_json.w (without `parent`: the JS binary the fixtures come from does not write it)
     pub(super) async fn thread_json(&self, id: &str) -> Option<Value> {
-        let m = self.hub.model().await; let t = m.threads.get(id)?.clone(); drop(m);
-        let phase = self.phase(id, &t.turn, t.pending).await;
-        let parent = { let w = self.world().await; let p = w.tree_raw(id); // Tree.raw: a link to a live thread of the same project, never to itself
-            if !p.is_empty() && p != id && w.threads.get(&p).map_or(false, |x| !x.deleted && x.project == t.project) && w.threads.get(id).map_or(false, |x| !x.deleted) { p } else { String::new() } };
-        let (busy, titles, model) = { let w = self.world().await; let (b, ti) = w.work(id); (b, ti, w.threads.get(id).map_or(t.model.clone(), |x| x.model.clone())) }; // the model as the agents run it: a model picked alone is a ModesSet, which the hub's model does not fold
-        Some(json!({"id":id,"project":t.project,"title":t.title,"provider":t.provider,"model":model,"turn":t.turn,"activity":t.activity,"parent":parent,"phase":phase,"waiting":busy,"work":titles}))
+        let t = { let m = self.hub.model().await; m.threads.get(id)?.clone() };
+        let w = self.world().await;
+        Some(Self::thread_json_with(id, &t, &w))
     }
 
     pub async fn tool_caps(&self, thread: &str) -> (bool, Value) {
@@ -40,12 +43,21 @@ impl Agents {
     pub async fn tool_list(&self, thread: &str) -> (bool, Value) {
         let project = { let w = self.world().await; match w.threads.get(thread) { Some(t) => t.project.clone(), None => return fail(NOT_HERE) } };
         let room = self.mailroom(); let bot = match &room { Some(m) => m.reach(thread, thread).await == Some(true), None => false }; // Mcp.scope "*": a bot sees every project's threads
-        let mut ids: Vec<String> = { let m = self.hub.model().await; m.threads.iter().filter(|(_, t)| (if bot { !t.project.is_empty() } else { t.project == project }) && !t.deleted).map(|(k, _)| k.clone()).collect() };
-        ids.sort(); let mut out = vec![];
-        for id in ids {
+        let mut entries: Vec<(String, crate::model::ThreadMeta)> = {
+            let m = self.hub.model().await;
+            m.threads.iter()
+                .filter(|(_, t)| (if bot { !t.project.is_empty() } else { t.project == project }) && !t.deleted)
+                .map(|(k, t)| (k.clone(), t.clone()))
+                .collect()
+        };
+        entries.sort_by(|a, b| a.0.cmp(&b.0));
+        let mut visible: Vec<(String, crate::model::ThreadMeta)> = Vec::with_capacity(entries.len());
+        for (id, t) in entries {
             if let Some(m) = &room { if m.hidden(thread, &id).await { continue } } else if crate::state::is_mail_run_id(&id) { continue } // Mcp.run.threads
-            if let Some(j) = self.thread_json(&id).await { out.push(j) }
+            visible.push((id, t));
         }
+        let w = self.world().await;
+        let out: Vec<Value> = visible.iter().map(|(id, t)| Self::thread_json_with(id, t, &w)).collect();
         (true, json!({"threads":out}))
     }
     pub async fn tool_read(&self, thread: &str, a: &Value) -> (bool, Value) {
@@ -54,7 +66,13 @@ impl Agents {
         let max_bytes = a.get("maxBytes").and_then(|l| l.as_u64().or_else(|| l.as_str().and_then(|s| s.parse().ok()))).unwrap_or(160 * 1024).clamp(1024, 192 * 1024) as usize;
         let mut rows: Vec<crate::model::Row> = vec![]; let mut before = 0u64;
         while rows.len() < limit {
-            let page = { let m = self.hub.model().await; match m.page(&self.hub.store, target, before, 32) { Ok(p) => p, Err(_) => break } };
+            // Pick page ordinals under the Model lock, then hydrate rows from disk off-thread without holding Model.
+            let picks = { let m = self.hub.model().await; m.page_picks(target, before, 32) };
+            let store = self.hub.store.clone();
+            let page = match tokio::task::spawn_blocking(move || crate::model::Model::hydrate_page(&store, picks)).await {
+                Ok(Ok(p)) => p,
+                _ => break,
+            };
             if page.rows.is_empty() { break }
             let oldest = page.rows.iter().map(|r| r.ord).min().unwrap_or(0); rows.extend(page.rows.into_iter().filter(|r| before == 0 || r.ord < before));
             if oldest <= 1 || page.below == 0 { break } before = oldest;
