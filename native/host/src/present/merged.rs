@@ -152,7 +152,21 @@ pub fn merged_projects_in<'a>(st: &'a State, far: &[(String, &'a State)], away: 
     let mut by: Vec<(String, Vec<Copy<'a>>)> = vec![];
     let mut slot: HashMap<String, usize> = HashMap::new();
     let mut put = |key: String, c: Copy<'a>| { let i = *slot.entry(key.clone()).or_insert_with(|| { by.push((key, vec![])); by.len() - 1 }); by[i].1.push(c) };
-    let live_act = |s: &State, id: &str, created: u64| s.threads.iter().filter(|(tid, t)| t.project == id && !t.deleted && !s.run_hidden(tid)).map(|(_, t)| t.activity.max(t.created)).max().unwrap_or(created);
+    // Pre-group live threads by `(state_ptr, project_id)` once so `live_act` and per-project thread assembly
+    // run in O(T + P) instead of O(P * T).
+    let mut threads_by_proj: HashMap<(usize, &str), Vec<(&String, &crate::state::Thread)>> = HashMap::new();
+    let mut max_act_by_proj: HashMap<(usize, &str), u64> = HashMap::new();
+    for s in std::iter::once(st).chain(far.iter().map(|(_, f)| *f)) {
+        let sp = s as *const State as usize;
+        for (tid, t) in &s.threads {
+            if t.deleted || s.run_hidden(tid) { continue }
+            let act = t.activity.max(t.created);
+            let e = max_act_by_proj.entry((sp, t.project.as_str())).or_insert(0);
+            if act > *e { *e = act; }
+            threads_by_proj.entry((sp, t.project.as_str())).or_default().push((tid, t));
+        }
+    }
+    let live_act = |s: &State, id: &str, created: u64| max_act_by_proj.get(&(s as *const State as usize, id)).copied().unwrap_or(created);
     let set = |s: &'a State, k: String| s.settings.get(&k).map(String::as_str).unwrap_or("");
     // this machine's, oldest first (so of two local projects of one repository the older names the row)
     let mut lp: Vec<_> = st.projects.iter().filter(|(id, p)| !p.removed && id.as_str() != crate::sidebar::SCRATCH && !crate::sidebar::is_chats(id)).collect();
@@ -221,9 +235,13 @@ pub fn merged_projects_in<'a>(st: &'a State, far: &[(String, &'a State)], away: 
                 let state = if c.machine.is_empty() { "here" } else if c.st.is_none() { "off" } else if away(&c.machine) { "away" } else { "on" };
                 machines.push(chip(&c.machine, here, state));
             }
-            if let Some(s) = c.st { for (tid, t) in s.threads.iter().filter(|(tid, t)| t.project == c.id && !t.deleted && !s.run_hidden(tid)) {
-                threads.push(MergedThread { machine: c.machine.clone(), id: tid.clone(), title: t.title.clone(), activity: t.activity.max(t.created), pinned: t.pinned, archived: t.archived, src: Some(s), status: String::new() });
-            } }
+            if let Some(s) = c.st {
+                if let Some(ts) = threads_by_proj.get(&(s as *const State as usize, c.id.as_str())) {
+                    for (tid, t) in ts {
+                        threads.push(MergedThread { machine: c.machine.clone(), id: (*tid).clone(), title: t.title.clone(), activity: t.activity.max(t.created), pinned: t.pinned, archived: t.archived, src: Some(s), status: String::new() });
+                    }
+                }
+            }
         }
         for t in reg_threads.remove(&key).unwrap_or_default() {
             threads.push(MergedThread { machine: t.machine.clone(), id: t.id.clone(), title: t.title.clone(), activity: t.activity, pinned: t.pinned, archived: false, src: None, status: t.status.clone() });
