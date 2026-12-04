@@ -397,25 +397,36 @@ impl Agents {
     pub async fn viewer_show_and_render(self: &Arc<Self>, thread: &str, a: &Value) -> (bool, Value) {
         let raw_path = a.get("path").and_then(Value::as_str).unwrap_or("");
         let raw_kind = a.get("kind").and_then(Value::as_str).unwrap_or("");
-        let (ok, show_val) = self.viewer_show(thread, raw_path, raw_kind, true, true).await;
-        if !ok { return (false, show_val) }
         let trimmed = raw_path.trim();
-        let abs = if crate::plat::fs::is_abs(trimmed) {
-            trimmed.to_string()
+        let resolved = if crate::plat::fs::is_abs(trimmed) {
+            let routed = kc::route(trimmed);
+            if std::path::Path::new(&routed).is_file() { Some(routed) } else { Some(trimmed.to_string()) }
         } else {
             let cwd = self.world().await.cwd(thread);
-            if cwd.is_empty() { return fail("path must be absolute") }
-            std::path::Path::new(&cwd).join(trimmed).to_string_lossy().into_owned()
+            if cwd.is_empty() { None } else {
+                let abs = std::path::Path::new(&cwd).join(trimmed).to_string_lossy().into_owned();
+                let routed = kc::route(&abs);
+                if std::path::Path::new(&routed).is_file() { Some(routed) } else { Some(abs) }
+            }
         };
-        let routed = kc::route(&abs);
-        let resolved = if std::path::Path::new(&routed).is_file() { routed } else { abs };
         let mut ra = a.clone();
         if let Some(o) = ra.as_object_mut() {
             if raw_kind.eq_ignore_ascii_case("board") {
                 o.insert("kind".into(), json!("pcb"));
             }
         }
-        match crate::files::kicad::vrender::render_inner(&self.hub, &resolved, &ra).await {
+        // Overlap waiting for the viewer client to settle (up to 3 s) with rendering the file.
+        let show_fut = self.viewer_show(thread, raw_path, raw_kind, true, true);
+        let render_fut = async {
+            match &resolved {
+                Some(p) => Some(crate::files::kicad::vrender::render_inner(&self.hub, p, &ra).await),
+                None => None,
+            }
+        };
+        let ((ok, show_val), render_res) = tokio::join!(show_fut, render_fut);
+        if !ok { return (false, show_val) }
+        let Some(render_res) = render_res else { return fail("path must be absolute") };
+        match render_res {
             Ok((mut meta, inline)) => {
                 if let (Some(mo), Some(so)) = (meta.as_object_mut(), show_val.as_object()) {
                     for (k, v) in so {

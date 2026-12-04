@@ -189,33 +189,66 @@ impl Mcp {
 
     async fn conn(self: Arc<Self>, mut s: TcpStream, cid: u64) -> anyhow::Result<()> {
         let port = self.port;
-        let mut buf: Vec<u8> = Vec::new(); let mut tmp = [0u8; 8192];
-        let (head_len, method, target, clen, bearer) = loop {
-            let n = tokio::time::timeout(Duration::from_secs(30), s.read(&mut tmp)).await??; if n == 0 { trace(port, cid, &format!("EOF in head after {} bytes", buf.len())); return Ok(()) } buf.extend_from_slice(&tmp[..n]);
-            if buf.len() > 16384 && !buf.windows(4).any(|w| w == b"\r\n\r\n") { return Ok(()) }
-            let mut hs = [httparse::EMPTY_HEADER; 32]; let mut r = httparse::Request::new(&mut hs);
-            match r.parse(&buf) { Ok(httparse::Status::Complete(l)) => { let cl = r.headers.iter().find(|h| h.name.eq_ignore_ascii_case("content-length")).and_then(|h| std::str::from_utf8(h.value).ok()).and_then(|v| v.trim().parse::<usize>().ok()).unwrap_or(0);
-                let bearer = r.headers.iter().find(|h| h.name.eq_ignore_ascii_case("authorization")).and_then(|h| std::str::from_utf8(h.value).ok()).and_then(bearer_of).unwrap_or_default();
-                break (l, r.method.unwrap_or("").to_string(), r.path.unwrap_or("").to_string(), cl, bearer) } Ok(_) => continue, Err(e) => { trace(port, cid, &format!("BAD HEAD {e}")); return Ok(()) } }
-        };
-        let reply = |status: &str, body: &str| format!("HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n{body}", body.len());
-        trace(port, cid, &format!("head {method} {} clen={clen} got={}", target.split('?').next().unwrap_or(""), buf.len() - head_len));
-        if clen > MAX_BODY { trace(port, cid, &format!("413 clen={clen}")); s.write_all(reply("413 Payload Too Large", &error(&Value::Null, -32600, "the request is too large").to_string()).as_bytes()).await?; return Ok(()) }
-        while buf.len() < head_len + clen { let n = tokio::time::timeout(Duration::from_secs(30), s.read(&mut tmp)).await??; if n == 0 { trace(port, cid, &format!("EOF in body at {}/{clen}", buf.len() - head_len)); return Ok(()) } buf.extend_from_slice(&tmp[..n]) }
-        let body = String::from_utf8_lossy(&buf[head_len..head_len + clen]).into_owned();
-        let (path, query) = target.split_once('?').unwrap_or((&target, ""));
-        let seg = path.strip_prefix("/mcp/").unwrap_or("");
-        // the key rides in `Authorization: Bearer` (Codex: its argv never carries it, F-009) or, for a client that can only hold a URL, in `?k=`
-        let k = if bearer.is_empty() { query.split('&').find_map(|p| p.strip_prefix("k=")).unwrap_or("") } else { bearer.as_str() };
-        if method != "POST" || seg.is_empty() || !same(k, &mcp_key(&self.secret, seg)) { trace(port, cid, &format!("401 seg={seg} keylen={}", k.len())); s.write_all(reply("401 Unauthorized", &error(&Value::Null, -32001, "unauthorized: this MCP URL's key is not the thread's").to_string()).as_bytes()).await?; return Ok(()) }
-        let (thread, gen) = seg.split_once('.').map(|(a, b)| (a.to_string(), b.to_string())).unwrap_or((seg.to_string(), String::new()));
-        if tracing() { let o: Value = serde_json::from_str(&body).unwrap_or(Value::Null); trace(port, cid, &format!("dispatch {seg} {} {}", sv(&o, "method"), o.pointer("/params/name").and_then(Value::as_str).unwrap_or(""))); }
-        let t0 = std::time::Instant::now();
-        let out = self.handle(&thread, &gen, &body, &mut s).await;
-        let txt = match &out { Some(v) => reply("200 OK", &v.to_string()), None => reply("202 Accepted", "") };
-        if tracing() { trace(port, cid, &format!("answer after {}ms: {}", t0.elapsed().as_millis(), match &out { Some(v) => format!("200 {}b {}", v.to_string().len(), v.to_string().chars().take(160).collect::<String>()), None => "202 (none)".into() })); }
-        if let Err(e) = s.write_all(txt.as_bytes()).await { trace(port, cid, &format!("WRITE FAILED {e}")); return Err(e.into()) }
-        trace(port, cid, "written");
+        let _ = s.set_nodelay(true);
+        let mut buf: Vec<u8> = Vec::new();
+        let mut tmp = [0u8; 8192];
+        let mut req_idx: u64 = 0;
+        loop {
+            req_idx += 1;
+            let (head_len, method, target, clen, bearer, keep_alive) = loop {
+                if !buf.is_empty() {
+                    if buf.len() > 16384 && !buf.windows(4).any(|w| w == b"\r\n\r\n") { return Ok(()) }
+                    let mut hs = [httparse::EMPTY_HEADER; 32];
+                    let mut r = httparse::Request::new(&mut hs);
+                    match r.parse(&buf) {
+                        Ok(httparse::Status::Complete(l)) => {
+                            let cl = r.headers.iter().find(|h| h.name.eq_ignore_ascii_case("content-length")).and_then(|h| std::str::from_utf8(h.value).ok()).and_then(|v| v.trim().parse::<usize>().ok()).unwrap_or(0);
+                            let bearer = r.headers.iter().find(|h| h.name.eq_ignore_ascii_case("authorization")).and_then(|h| std::str::from_utf8(h.value).ok()).and_then(bearer_of).unwrap_or_default();
+                            let conn_hdr = r.headers.iter().find(|h| h.name.eq_ignore_ascii_case("connection")).and_then(|h| std::str::from_utf8(h.value).ok()).unwrap_or("");
+                            let http11 = r.version == Some(1);
+                            let ka = if http11 { !conn_hdr.eq_ignore_ascii_case("close") } else { conn_hdr.eq_ignore_ascii_case("keep-alive") };
+                            break (l, r.method.unwrap_or("").to_string(), r.path.unwrap_or("").to_string(), cl, bearer, ka)
+                        }
+                        Ok(_) => {}
+                        Err(e) => { trace(port, cid, &format!("BAD HEAD {e}")); return Ok(()) }
+                    }
+                }
+                let idle_wait = if req_idx == 1 { Duration::from_secs(30) } else { Duration::from_secs(60) };
+                let n = match tokio::time::timeout(idle_wait, s.read(&mut tmp)).await {
+                    Ok(Ok(n)) => n,
+                    Ok(Err(e)) if req_idx > 1 && buf.is_empty() => { trace(port, cid, &format!("idle close {e}")); return Ok(()) }
+                    Ok(Err(e)) => return Err(e.into()),
+                    Err(_) if req_idx > 1 && buf.is_empty() => return Ok(()),
+                    Err(e) => return Err(e.into()),
+                };
+                if n == 0 { trace(port, cid, &format!("EOF in head after {} bytes", buf.len())); return Ok(()) }
+                buf.extend_from_slice(&tmp[..n]);
+            };
+            let reply = |status: &str, body: &str, ka: bool| format!(
+                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nCache-Control: no-cache\r\nConnection: {}\r\n\r\n{body}",
+                body.len(),
+                if ka { "keep-alive" } else { "close" }
+            );
+            trace(port, cid, &format!("head {method} {} clen={clen} got={}", target.split('?').next().unwrap_or(""), buf.len() - head_len));
+            if clen > MAX_BODY { trace(port, cid, &format!("413 clen={clen}")); s.write_all(reply("413 Payload Too Large", &error(&Value::Null, -32600, "the request is too large").to_string(), false).as_bytes()).await?; return Ok(()) }
+            while buf.len() < head_len + clen { let n = tokio::time::timeout(Duration::from_secs(30), s.read(&mut tmp)).await??; if n == 0 { trace(port, cid, &format!("EOF in body at {}/{clen}", buf.len() - head_len)); return Ok(()) } buf.extend_from_slice(&tmp[..n]) }
+            let body = String::from_utf8_lossy(&buf[head_len..head_len + clen]).into_owned();
+            buf.drain(..head_len + clen);
+            let (path, query) = target.split_once('?').unwrap_or((&target, ""));
+            let seg = path.strip_prefix("/mcp/").unwrap_or("");
+            // the key rides in `Authorization: Bearer` (Codex: its argv never carries it, F-009) or, for a client that can only hold a URL, in `?k=`
+            let k = if bearer.is_empty() { query.split('&').find_map(|p| p.strip_prefix("k=")).unwrap_or("") } else { bearer.as_str() };
+            if method != "POST" || seg.is_empty() || !same(k, &mcp_key(&self.secret, seg)) { trace(port, cid, &format!("401 seg={seg} keylen={}", k.len())); s.write_all(reply("401 Unauthorized", &error(&Value::Null, -32001, "unauthorized: this MCP URL's key is not the thread's").to_string(), false).as_bytes()).await?; return Ok(()) }
+            let (thread, gen) = seg.split_once('.').map(|(a, b)| (a.to_string(), b.to_string())).unwrap_or((seg.to_string(), String::new()));
+            if tracing() { let o: Value = serde_json::from_str(&body).unwrap_or(Value::Null); trace(port, cid, &format!("dispatch {seg} {} {}", sv(&o, "method"), o.pointer("/params/name").and_then(Value::as_str).unwrap_or(""))); }
+            let t0 = std::time::Instant::now();
+            let out = self.handle(&thread, &gen, &body, &mut s).await;
+            let txt = match &out { Some(v) => reply("200 OK", &v.to_string(), keep_alive), None => reply("202 Accepted", "", keep_alive) };
+            if tracing() { trace(port, cid, &format!("answer after {}ms: {}", t0.elapsed().as_millis(), match &out { Some(v) => format!("200 {}b {}", v.to_string().len(), v.to_string().chars().take(160).collect::<String>()), None => "202 (none)".into() })); }
+            if let Err(e) = s.write_all(txt.as_bytes()).await { trace(port, cid, &format!("WRITE FAILED {e}")); return Err(e.into()) }
+            trace(port, cid, "written");
+            if !keep_alive { break; }
+        }
         s.shutdown().await.ok(); Ok(())
     }
 
