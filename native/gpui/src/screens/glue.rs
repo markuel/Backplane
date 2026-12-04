@@ -439,6 +439,14 @@ impl Backplane {
         self.screens.solid_slot = slot;
     }
 
+    /// A pre-decoded 2D plot frame arrived from the hub socket task (CBOR + varint decoding already done off the UI thread).
+    pub(crate) fn plot_decoded_received(&mut self, key: Option<String>, bytes_len: usize, decoded: crate::screens::plot::DecodedFrame, cx: &mut Context<Self>) {
+        if let Some(k) = &key { eprintln!("GPUI_LOG {}", serde_json::json!({"plot_frame":{"key":k,"bytes":bytes_len}})); }
+        if !self.screens.plots.tiles.is_empty()
+            && !key.as_deref().is_some_and(|k| self.screens.plots.watches(k)) { return; }
+        if let Err(e) = self.screens.plot.apply_decoded(decoded) { eprintln!("GPUI_LOG {{\"plot\":\"{e}\"}}"); }
+        cx.notify();
+    }
     /// A plot-lane frame arrived on the socket: a solid (3D) frame goes to the 3D page, anything else to the plot store.
     pub(crate) fn plot_received(&mut self, bytes: Vec<u8>, cx: &mut Context<Self>) {
         let key = crate::viewers::solid::peek_key(&bytes);

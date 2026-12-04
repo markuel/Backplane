@@ -3,23 +3,44 @@
 //! (`viewDelta {base:"", token}` plus the fields) or ops from that body. Bodies are `{shown, session, window, overlay}`.
 use anyhow::{bail, ensure, Context, Result};
 use serde_json::Value;
-use std::collections::{HashMap, VecDeque};
+use std::{collections::{HashMap, VecDeque}, sync::Arc};
 
 const MAX_OPS: usize = 20000;
 const MAX_DEPTH: usize = 96;
 pub const BASES: usize = 16;
 const FIELDS: [&str; 4] = ["shown", "session", "window", "overlay"];
 
+/// Top-level `{shown, session, window, overlay}` sections kept behind `Arc<Value>` so incremental
+/// deltas copy-on-write only the top-level section(s) actually modified instead of deep-cloning
+/// the entire body tree twice per update.
+#[derive(Clone, Default)]
+pub struct SharedBody(pub HashMap<String, Arc<Value>>);
+
+impl SharedBody {
+    pub fn from_value(v: Value) -> Self {
+        let mut map = HashMap::new();
+        if let Value::Object(o) = v {
+            for (k, val) in o { map.insert(k, Arc::new(val)); }
+        }
+        Self(map)
+    }
+    pub fn to_value(&self) -> Value {
+        let mut o = serde_json::Map::with_capacity(self.0.len());
+        for (k, v) in &self.0 { o.insert(k.clone(), (**v).clone()); }
+        Value::Object(o)
+    }
+}
+
 /// The last bodies received, by token, bounded, plus the newest token per view target so
 /// switching back to a recently opened thread diffs against that thread's own cached body.
 #[derive(Default)]
-pub struct Bases { map: HashMap<String, Value>, order: VecDeque<String>, by_target: HashMap<String, String>, pub newest: String }
+pub struct Bases { map: HashMap<String, SharedBody>, order: VecDeque<String>, by_target: HashMap<String, String>, pub newest: String }
 impl Bases {
     pub fn clear(&mut self) { self.map.clear(); self.order.clear(); self.by_target.clear(); self.newest.clear(); }
     pub fn target_key(target: &Value) -> String {
         format!("{}:{}", target["kind"].as_str().unwrap_or(""), target["id"].as_str().unwrap_or(""))
     }
-    pub fn keep(&mut self, token: String, body: Value) {
+    pub fn keep_shared(&mut self, token: String, body: SharedBody) {
         if self.map.insert(token.clone(), body).is_none() { self.order.push_back(token.clone()); }
         self.newest = token;
         while self.order.len() > BASES {
@@ -29,10 +50,16 @@ impl Bases {
             }
         }
     }
-    pub fn keep_for(&mut self, target: &Value, token: String, body: Value) {
+    pub fn keep_shared_for(&mut self, target: &Value, token: String, body: SharedBody) {
         let key = Self::target_key(target);
-        self.keep(token.clone(), body);
+        self.keep_shared(token.clone(), body);
         if !key.is_empty() { self.by_target.insert(key, token); }
+    }
+    pub fn keep(&mut self, token: String, body: Value) {
+        self.keep_shared(token, SharedBody::from_value(body));
+    }
+    pub fn keep_for(&mut self, target: &Value, token: String, body: Value) {
+        self.keep_shared_for(target, token, SharedBody::from_value(body));
     }
     /// Best base token to offer for `target`: the newest cached body for that same target if still
     /// held, else the newest body overall (so the sidebar and chrome still diff cleanly).
@@ -43,7 +70,8 @@ impl Bases {
         }
         self.newest.as_str()
     }
-    pub fn get(&self, token: &str) -> Option<&Value> { self.map.get(token) }
+    pub fn get_shared(&self, token: &str) -> Option<&SharedBody> { self.map.get(token) }
+    pub fn get(&self, token: &str) -> Option<Value> { self.map.get(token).map(SharedBody::to_value) }
 }
 
 fn step<'a>(node: &'a mut Value, key: &Value) -> Result<&'a mut Value> {
@@ -110,9 +138,54 @@ fn valid_token(v: &Value) -> Option<&str> {
     let t = v.as_str()?;
     (!t.is_empty() && t.len() <= 16 && !t.starts_with('0') && t.bytes().all(|b| b.is_ascii_digit())).then_some(t)
 }
-/// The full result from a delta reply `r`, its token and the body to keep. Errors when the reply is
-/// malformed or names a body this client does not hold; the caller then asks for the whole view.
-pub fn picture(mut r: Value, offered: &str, request_revision: u64, bases: &Bases, draft: Option<&str>) -> Result<(Value, String, Value)> {
+/// Apply ops to a `SharedBody`, copy-on-writing only the top-level field(s) each op touches.
+pub fn apply_shared(base: Option<SharedBody>, ops: &Value, draft: Option<&str>) -> Result<SharedBody> {
+    let ops = ops.as_array().context("delta ops")?;
+    /* i18n-ok: decoder errors, logged */ ensure!(ops.len() <= MAX_OPS, "delta ops");
+    let mut body = base;
+    for op in ops {
+        let op = op.as_array().context("delta op")?;
+        let path = op.get(1).and_then(Value::as_array).context("delta op")?;
+        /* i18n-ok: decoder errors, logged */ ensure!(path.len() <= MAX_DEPTH, "delta op");
+        let kind = op.first().and_then(Value::as_str).unwrap_or("");
+        if path.is_empty() {
+            let mut whole = body.take().map(|b| b.to_value()).unwrap_or(Value::Null);
+            match kind {
+                /* i18n-ok: decoder errors, logged */ "t" => { ensure!(op.len() == 2, "delta op"); let d = draft.filter(|d| !d.is_empty()).context("delta draft")?; whole = Value::String(d.to_string()); }
+                /* i18n-ok: decoder errors, logged */ "s" => { ensure!(op.len() == 3, "delta op"); whole = op[2].clone(); }
+                /* i18n-ok: decoder errors, logged */ "a" => { ensure!(op.len() == 3, "delta op"); rebuild(&mut whole, &op[2])?; }
+                /* i18n-ok: decoder errors, logged */ _ => bail!("delta op"),
+            }
+            /* i18n-ok: decoder errors, logged */ ensure!(whole.is_object(), "invalid view delta body");
+            body = Some(SharedBody::from_value(whole));
+            continue;
+        }
+        let map = &mut body.as_mut().context("delta without base")?.0;
+        let top = path[0].as_str().context("delta key")?;
+        let rest = &path[1..];
+        if rest.is_empty() {
+            match kind {
+                /* i18n-ok: decoder errors, logged */ "t" => { ensure!(op.len() == 2, "delta op"); let d = draft.filter(|d| !d.is_empty()).context("delta draft")?; let entry = map.get_mut(top).context("delta path")?; *entry = Arc::new(Value::String(d.to_string())); }
+                /* i18n-ok: decoder errors, logged */ "s" => { ensure!(op.len() == 3, "delta op"); let entry = map.get_mut(top).context("delta path")?; *entry = Arc::new(op[2].clone()); }
+                /* i18n-ok: decoder errors, logged */ "a" => { ensure!(op.len() == 3, "delta op"); let entry = map.get_mut(top).context("delta path")?; rebuild(Arc::make_mut(entry), &op[2])?; }
+                /* i18n-ok: decoder errors, logged */ _ => bail!("delta op"),
+            }
+        } else {
+            let entry = map.get_mut(top).context("delta path")?;
+            let node = walk(Arc::make_mut(entry), rest)?;
+            match kind {
+                /* i18n-ok: decoder errors, logged */ "t" => { ensure!(op.len() == 2, "delta op"); let d = draft.filter(|d| !d.is_empty()).context("delta draft")?; *node = Value::String(d.to_string()); }
+                /* i18n-ok: decoder errors, logged */ "s" => { ensure!(op.len() == 3, "delta op"); *node = op[2].clone(); }
+                /* i18n-ok: decoder errors, logged */ "a" => { ensure!(op.len() == 3, "delta op"); rebuild(node, &op[2])?; }
+                /* i18n-ok: decoder errors, logged */ _ => bail!("delta op"),
+            }
+        }
+    }
+    body.context("empty delta")
+}
+
+/// The full result from a delta reply `r`, its token and the shared body to keep.
+pub fn picture_shared(mut r: Value, offered: &str, request_revision: u64, bases: &Bases, draft: Option<&str>) -> Result<(Value, String, SharedBody)> {
     let d = r.as_object_mut().and_then(|o| o.remove("viewDelta")).context("no view delta")?;
     /* i18n-ok: decoder errors, logged */ ensure!(d.is_object() && d["version"] == 1, "invalid view delta");
     let token = valid_token(&d["token"]).context("invalid token")?.to_string();
@@ -121,9 +194,9 @@ pub fn picture(mut r: Value, offered: &str, request_revision: u64, bases: &Bases
     let obj = r.as_object_mut().context("reply not an object")?;
     let body = if d.get("ops").is_none() {
         /* i18n-ok: decoder errors, logged */ ensure!(base.is_empty() && obj.contains_key("shown"), "invalid whole view");
-        let mut body = serde_json::Map::new();
-        for k in FIELDS { if let Some(v) = obj.remove(k) { body.insert(k.to_string(), v); } }
-        Value::Object(body)
+        let mut map = HashMap::with_capacity(FIELDS.len());
+        for k in FIELDS { if let Some(v) = obj.remove(k) { map.insert(k.to_string(), Arc::new(v)); } }
+        SharedBody(map)
     } else {
         /* i18n-ok: decoder errors, logged */ ensure!(FIELDS.iter().all(|k| !obj.contains_key(*k)), "unacknowledged view delta");
         let ops = &d["ops"];
@@ -134,14 +207,21 @@ pub fn picture(mut r: Value, offered: &str, request_revision: u64, bases: &Bases
         } else {
             /* i18n-ok: decoder errors, logged */ ensure!(base == offered, "unacknowledged view delta");
         }
-        let base_body = if fresh { None } else { Some(bases.get(base).context("unknown base")?.clone()) };
-        let body = apply(base_body, ops, draft)?;
-        /* i18n-ok: decoder errors, logged */ ensure!(body.is_object() && body.get("shown").is_some(), "invalid view delta body");
+        let base_body = if fresh { None } else { Some(bases.get_shared(base).context("unknown base")?.clone()) };
+        let body = apply_shared(base_body, ops, draft)?;
+        /* i18n-ok: decoder errors, logged */ ensure!(body.0.contains_key("shown"), "invalid view delta body");
         body
     };
-    // The result the client reads: the reply's own fields with the body's.
     let mut full = r;
-    for (k, v) in body.as_object().unwrap() { full[k.as_str()] = v.clone(); }
+    for (k, v) in &body.0 { full[k.as_str()] = (**v).clone(); }
+    Ok((full, token, body))
+}
+
+/// The full result from a delta reply `r`, its token and the body to keep. Errors when the reply is
+/// malformed or names a body this client does not hold; the caller then asks for the whole view.
+pub fn picture(r: Value, offered: &str, request_revision: u64, bases: &Bases, draft: Option<&str>) -> Result<(Value, String, Value)> {
+    let (full, token, shared) = picture_shared(r, offered, request_revision, bases, draft)?;
+    let body = shared.to_value();
     Ok((full, token, body))
 }
 

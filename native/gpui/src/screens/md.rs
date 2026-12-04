@@ -100,20 +100,51 @@ fn design_word(rest: &str) -> bool {
 }
 /// Where the whole words of `words` sit in `s`, as byte ranges in order: a word starts after a space or an opening bracket or quote, and ends at the end, a space or punctuation.
 pub fn word_ranges(s: &str, words: &[String]) -> Vec<(usize, usize)> {
+    if s.is_empty() || words.is_empty() { return vec![]; }
     let opens = |c: char| c.is_whitespace() || matches!(c, '(' | '[' | '"' | '\'' | '`');
-    let mut out: Vec<(usize, usize)> = vec![]; let mut at = 0;
-    while at < s.len() {
-        let hit = words.iter().filter(|w| !w.is_empty()).filter_map(|w| { let mut from = at;
-            while let Some(i) = s[from..].find(w.as_str()) { let i = from + i; let end = i + w.len();
-                let before = i == 0 || s[..i].ends_with(opens);
-                let after = s[end..].chars().next().map_or(true, |c| {
-                    !(c.is_alphanumeric() || matches!(c, '-' | '_' | '/' | '+' | '['))
-                        && !(c == '.' && s[end + c.len_utf8()..].chars().next().map_or(false, |d| d.is_alphanumeric()))
-                        && !(c == ':' && s[end + c.len_utf8()..].chars().next().map_or(false, |d| d.is_alphanumeric() || matches!(d, '-' | '_' | '/')))
-                });
-                if before && after { return Some((i, end)) } from = i + s[i..].chars().next().map_or(1, char::len_utf8); }
-            None }).min_by_key(|(i, e)| (*i, std::cmp::Reverse(*e)));
-        match hit { Some((i, e)) => { out.push((i, e)); at = e; } None => break }
+    let next_for = |w: &str, mut from: usize| -> Option<(usize, usize)> {
+        while from < s.len() {
+            let i = from + s[from..].find(w)?;
+            let end = i + w.len();
+            let before = i == 0 || s[..i].ends_with(opens);
+            let after = s[end..].chars().next().map_or(true, |c| {
+                !(c.is_alphanumeric() || matches!(c, '-' | '_' | '/' | '+' | '['))
+                    && !(c == '.' && s[end + c.len_utf8()..].chars().next().map_or(false, |d| d.is_alphanumeric()))
+                    && !(c == ':' && s[end + c.len_utf8()..].chars().next().map_or(false, |d| d.is_alphanumeric() || matches!(d, '-' | '_' | '/')))
+            });
+            if before && after { return Some((i, end)); }
+            from = i + s[i..].chars().next().map_or(1, char::len_utf8);
+        }
+        None
+    };
+    // Cache each non-empty word's next valid match so every word scans `s` at most once.
+    let mut active: Vec<(&str, Option<(usize, usize)>)> = words.iter()
+        .filter(|w| !w.is_empty())
+        .map(|w| (w.as_str(), next_for(w.as_str(), 0)))
+        .filter(|(_, hit)| hit.is_some())
+        .collect();
+    let mut out: Vec<(usize, usize)> = vec![];
+    let mut at = 0;
+    while !active.is_empty() && at < s.len() {
+        let mut best: Option<(usize, usize)> = None;
+        for (_, hit) in &active {
+            if let Some(h) = *hit {
+                if best.map_or(true, |b| (h.0, std::cmp::Reverse(h.1)) < (b.0, std::cmp::Reverse(b.1))) {
+                    best = Some(h);
+                }
+            }
+        }
+        let Some((i, e)) = best else { break };
+        out.push((i, e));
+        at = e;
+        active.retain_mut(|(w, hit)| {
+            if let Some((hs, _)) = *hit {
+                if hs < at {
+                    *hit = next_for(w, at);
+                }
+            }
+            hit.is_some()
+        });
     }
     out
 }

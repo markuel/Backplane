@@ -1136,14 +1136,18 @@ impl KicadPane {
                 else if r < 0 { std::thread::sleep(std::time::Duration::from_millis(40)); }
             });
         }
-        // one 40 ms timer at a time, kept across wakes (a new timer per pass was a queued entry each in gpui's timer thread: a loop that never
-        // waited grew it without bound), and a wake that comes again within 2 ms of the last pass waits for the timer: the tick can never spin
-        cx.spawn(async move |weak, cx| { let _hold = hold_tx; let mut timer = Box::pin(cx.background_executor().timer(std::time::Duration::from_millis(40))); let mut last = std::time::Instant::now() - std::time::Duration::from_secs(1); loop {
+        // one timer at a time, kept across wakes (a new timer per pass was a queued entry each in gpui's timer thread: a loop that never
+        // waited grew it without bound), and a wake that comes again within 2 ms of the last pass waits for the timer: the tick can never spin.
+        // Back off to 250 ms when the pane is hidden and does not hold keys so idle panes do not sweep Win32 EnumWindows at 25 Hz.
+        cx.spawn(async move |weak, cx| { let _hold = hold_tx; let mut step = std::time::Duration::from_millis(40); let mut timer = Box::pin(cx.background_executor().timer(step)); let mut last = std::time::Instant::now() - std::time::Duration::from_secs(1); loop {
             let woke = if last.elapsed() < std::time::Duration::from_millis(2) { (&mut timer).await; false } else {
                 match futures_util::future::select(&mut timer, Box::pin(wake_rx.recv())).await { futures_util::future::Either::Left(_) => false, futures_util::future::Either::Right(_) => true }
             };
-            if !woke { timer = Box::pin(cx.background_executor().timer(std::time::Duration::from_millis(40))); }
-            if weak.update(cx, |this, cx| this.tick(cx)).is_err() { break }
+            let next_step = match weak.update(cx, |this, cx| {
+                this.tick(cx);
+                if !this.in_page && !this.keys && this.attached { std::time::Duration::from_millis(250) } else { std::time::Duration::from_millis(40) }
+            }) { Ok(d) => d, Err(_) => break };
+            if !woke || next_step != step { step = next_step; timer = Box::pin(cx.background_executor().timer(step)); }
             last = std::time::Instant::now();
             let _ = drained_tx.send(());
         } }).detach();
