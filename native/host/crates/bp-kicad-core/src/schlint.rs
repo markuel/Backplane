@@ -1153,11 +1153,65 @@ pub fn check_sheet(text: &str) -> Report {
         }
     }
 
+    // Build coarse spatial grids (15 mm cells) so all 7 overlap passes only test nearby items
+    // while preserving exact original index ordering via sorted deduplicated candidate queries.
+    const GRID_CELL: f64 = 15.0;
+    struct Grid { cells: HashMap<(i64, i64), Vec<usize>> }
+    impl Grid {
+        fn new() -> Self { Self { cells: HashMap::new() } }
+        fn insert(&mut self, idx: usize, bb: BBox) {
+            if !bb.is_valid() { return }
+            let (x0, x1) = ((bb.x0 / GRID_CELL).floor() as i64, (bb.x1 / GRID_CELL).floor() as i64);
+            let (y0, y1) = ((bb.y0 / GRID_CELL).floor() as i64, (bb.y1 / GRID_CELL).floor() as i64);
+            for cx in x0..=x1 { for cy in y0..=y1 { self.cells.entry((cx, cy)).or_default().push(idx); } }
+        }
+        fn query_sorted(&self, bb: BBox, out: &mut Vec<usize>) {
+            out.clear();
+            if !bb.is_valid() { return }
+            let (x0, x1) = ((bb.x0 / GRID_CELL).floor() as i64, (bb.x1 / GRID_CELL).floor() as i64);
+            let (y0, y1) = ((bb.y0 / GRID_CELL).floor() as i64, (bb.y1 / GRID_CELL).floor() as i64);
+            for cx in x0..=x1 {
+                for cy in y0..=y1 {
+                    if let Some(v) = self.cells.get(&(cx, cy)) { out.extend_from_slice(v); }
+                }
+            }
+            out.sort_unstable();
+            out.dedup();
+        }
+    }
+    let mut sym_body_grid = Grid::new();
+    let mut sym_full_grid = Grid::new();
+    for (i, s) in symbols.iter().enumerate() {
+        if let Some(raw) = s.body_bb { sym_body_grid.insert(i, raw.body_for_overlap()); }
+        let mut fb = s.full_bb;
+        if let Some(b) = s.body_bb { fb.union(b); }
+        for pin in &s.pins {
+            if !pin.hidden {
+                fb.add_pt(pin.conn.0, pin.conn.1);
+                fb.add_pt(pin.body_end.0, pin.body_end.1);
+            }
+        }
+        sym_full_grid.insert(i, fb);
+    }
+    let mut wire_grid = Grid::new();
+    for (idx, &(_, a, b)) in wire_segs.iter().enumerate() {
+        let mut bb = BBox::from_pt(a.0, a.1);
+        bb.add_pt(b.0, b.1);
+        wire_grid.insert(idx, bb);
+    }
+    let mut lbl_grid = Grid::new();
+    for (i, l) in labels.iter().enumerate() { lbl_grid.insert(i, l.bb); }
+    let mut txt_grid = Grid::new();
+    for (i, t) in texts.iter().enumerate() { txt_grid.insert(i, t.bb); }
+    let mut cands: Vec<usize> = Vec::new();
+
     // 1. Symbol-to-symbol body overlaps.
     for i in 0..symbols.len() {
         let Some(raw_a) = symbols[i].body_bb else { continue };
         let bb_a = raw_a.body_for_overlap();
-        for j in (i + 1)..symbols.len() {
+        sym_body_grid.query_sorted(bb_a, &mut cands);
+        for &j in &cands {
+            if j <= i { continue }
             let Some(raw_b) = symbols[j].body_bb else { continue };
             let bb_b = raw_b.body_for_overlap();
             let Some((ox, oy)) = bb_a.intersection(&bb_b) else { continue };
@@ -1254,7 +1308,9 @@ pub fn check_sheet(text: &str) -> Report {
             continue;
         }
         let inner = body.inset((bw * 0.25).min(0.25), (bh * 0.25).min(0.25));
-        for &(widx, a, b) in &wire_segs {
+        wire_grid.query_sorted(inner, &mut cands);
+        for &seg_i in &cands {
+            let (widx, a, b) = wire_segs[seg_i];
             if !wire_sym_seen.contains(&(sym_idx, widx))
                 && !sym_owns_endpoint(sym, a)
                 && !sym_owns_endpoint(sym, b)
@@ -1275,7 +1331,9 @@ pub fn check_sheet(text: &str) -> Report {
 
     // 4. Label-to-symbol and label-to-label overlaps.
     for lbl in &labels {
-        for sym in &symbols {
+        sym_body_grid.query_sorted(lbl.bb, &mut cands);
+        for &si in &cands {
+            let sym = &symbols[si];
             let Some(body) = sym.body_bb else { continue };
             let Some((ox, oy)) = lbl.bb.intersection(&body) else { continue };
             if ox > 0.15 && oy > 0.15 {
@@ -1291,7 +1349,9 @@ pub fn check_sheet(text: &str) -> Report {
         }
     }
     for i in 0..labels.len() {
-        for j in (i + 1)..labels.len() {
+        lbl_grid.query_sorted(labels[i].bb, &mut cands);
+        for &j in &cands {
+            if j <= i { continue }
             let Some((ox, oy)) = labels[i].bb.intersection(&labels[j].bb) else { continue };
             if ox > 0.15 && oy > 0.15 {
                 report.push(Finding {
@@ -1308,7 +1368,9 @@ pub fn check_sheet(text: &str) -> Report {
 
     // 5. Visible text overlaps (text-on-text, label-on-text, text-on-symbol-body, text-on-pin, text-on-wire).
     for i in 0..texts.len() {
-        for j in (i + 1)..texts.len() {
+        txt_grid.query_sorted(texts[i].bb, &mut cands);
+        for &j in &cands {
+            if j <= i { continue }
             let Some((ox, oy)) = texts[i].bb.intersection(&texts[j].bb) else { continue };
             if ox > 0.15 && oy > 0.15 {
                 let mut refs = vec![];
@@ -1333,7 +1395,9 @@ pub fn check_sheet(text: &str) -> Report {
     }
 
     for lbl in &labels {
-        for txt in &texts {
+        txt_grid.query_sorted(lbl.bb, &mut cands);
+        for &ti in &cands {
+            let txt = &texts[ti];
             let Some((ox, oy)) = lbl.bb.intersection(&txt.bb) else { continue };
             if ox > 0.15 && oy > 0.15 {
                 let mut refs = vec![lbl.text.clone()];
@@ -1354,12 +1418,15 @@ pub fn check_sheet(text: &str) -> Report {
 
     let mut text_pin_seen: BTreeSet<(usize, usize)> = BTreeSet::new();
     let mut text_wire_seen: BTreeSet<(usize, usize)> = BTreeSet::new();
+    let mut wire_cands: Vec<usize> = Vec::new();
     for (ti, txt) in texts.iter().enumerate() {
         let tw = txt.bb.width();
         let th = txt.bb.height();
         let txt_inner = txt.bb.inset((tw * 0.2).min(0.15), (th * 0.2).min(0.15));
 
-        for (si, sym) in symbols.iter().enumerate() {
+        sym_full_grid.query_sorted(txt.bb, &mut cands);
+        for &si in &cands {
+            let sym = &symbols[si];
             let is_owner = txt.owner_sym == Some(si);
             let mut body_hit = false;
             if !is_owner {
@@ -1419,7 +1486,9 @@ pub fn check_sheet(text: &str) -> Report {
             }
         }
 
-        for &(widx, a, b) in &wire_segs {
+        wire_grid.query_sorted(txt_inner, &mut wire_cands);
+        for &seg_i in &wire_cands {
+            let (widx, a, b) = wire_segs[seg_i];
             if !text_wire_seen.contains(&(ti, widx)) && segment_bbox_intersection_len(a, b, &txt_inner) > 0.3 {
                 text_wire_seen.insert((ti, widx));
                 let refs = txt.owner_sym.map(|s| vec![symbols[s].ref_name.clone()]).unwrap_or_default();
@@ -1438,11 +1507,30 @@ pub fn check_sheet(text: &str) -> Report {
     report
 }
 
-/// Check all `.kicad_sch` sheet texts in a schematic hierarchy, keeping each sheet independent.
+/// Check all `.kicad_sch` sheet texts in a schematic hierarchy, keeping each sheet independent and caching unchanged sheets by content hash.
 pub fn check_sheets(texts: &[String]) -> Report {
+    use std::hash::{Hash, Hasher};
+    use std::sync::{Mutex, OnceLock};
+    static SHEET_CACHE: OnceLock<Mutex<HashMap<(u64, usize), Report>>> = OnceLock::new();
+    let cache = SHEET_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
     let mut out = Report::default();
     for t in texts {
-        out.merge(check_sheet(t));
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        t.hash(&mut h);
+        let key = (h.finish(), t.len());
+        let cached = cache.lock().ok().and_then(|g| g.get(&key).cloned());
+        let rep = match cached {
+            Some(r) => r,
+            None => {
+                let r = check_sheet(t);
+                if let Ok(mut g) = cache.lock() {
+                    if g.len() >= 64 { g.clear(); }
+                    g.insert(key, r.clone());
+                }
+                r
+            }
+        };
+        out.merge(rep);
     }
     out
 }

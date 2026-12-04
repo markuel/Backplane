@@ -229,7 +229,9 @@ pub fn item_changes(old: &str, new: &str, schematic: bool) -> String {
     use std::collections::{BTreeMap, HashMap};
     let (a, b) = (crate::files::snapshot::items(old, schematic), crate::files::snapshot::items(new, schematic));
     let mut n: BTreeMap<&str, [usize; 3]> = BTreeMap::new(); // label -> added, changed, removed
-    let by_id = |v: &[(&'static str, &str, &str)]| -> HashMap<String, (&'static str, String)> { v.iter().filter(|x| !x.2.is_empty()).map(|x| (x.2.to_string(), (x.0, x.1.to_string()))).collect() };
+    fn by_id<'a>(v: &[(&'static str, &'a str, &'a str)]) -> HashMap<&'a str, (&'static str, &'a str)> {
+        v.iter().filter(|x| !x.2.is_empty()).map(|x| (x.2, (x.0, x.1))).collect()
+    }
     let (ia, ib) = (by_id(&a), by_id(&b));
     for (id, (l, t)) in &ib { match ia.get(id) { None => n.entry(l).or_default()[0] += 1, Some((_, t0)) if t0 != t => n.entry(l).or_default()[1] += 1, _ => {} } }
     for (id, (l, _)) in &ia { if !ib.contains_key(id) { n.entry(l).or_default()[2] += 1 } }

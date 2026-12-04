@@ -494,7 +494,7 @@ fn form(out: &mut Vec<Item>, i: u32, x: &Sx, key: &str, sig: u32, c: &Ctx) {
 enum Cn { W { id: String, pts: Vec<Pt> }, P { id: String, at: Pt, name: String }, K { id: String, name: String } }
 impl Cn { fn id(&self) -> &str { match self { Cn::W { id, .. } | Cn::P { id, .. } | Cn::K { id, .. } => id } } }
 fn um(v: f32) -> u32 { if v < 0.0 { 0u32.wrapping_sub(fl::to_u32(fl::round((-v) * 1000.0))) } else { fl::to_u32(fl::round(v * 1000.0)) } }
-fn conn_key(q: Pt) -> String { format!("{},{}", um(q.x), um(q.y)) }
+fn conn_key(q: Pt) -> (u32, u32) { (um(q.x), um(q.y)) }
 fn conn_sym(out: &mut Vec<Cn>, x: &Sx, key: &str, lib: &HashMap<&str, Lib>) {
     let (rf, val) = (prop(x, "Reference"), prop(x, "Value"));
     let power = rf.starts_with('#') && !rf.starts_with("#FLG");
@@ -536,7 +536,7 @@ fn conn_of(cs: &[Cn]) -> HashMap<String, String> {
     for c in cs { let id = c.id(); ix.entry(id).or_insert_with(|| { names.push(id); (names.len() - 1) as u32 }); }
     let mut u: Vec<u32> = (0..names.len() as u32).collect();
     fn join(u: &mut [u32], a: u32, b: u32) { let (x, y) = (find(u, a), find(u, b)); if x != y { u[x as usize] = y } }
-    let mut at: HashMap<String, u32> = HashMap::new();
+    let mut at: HashMap<(u32, u32), u32> = HashMap::new();
     let mut named: HashMap<&str, u32> = HashMap::new();
     let (mut qs, mut segs): (Vec<(u32, f32, f32)>, Vec<(u32, f32, f32, f32, f32, f32, f32, f32, f32)>) = (vec![], vec![]);
     for c in cs {
@@ -560,9 +560,20 @@ fn conn_of(cs: &[Cn]) -> HashMap<String, String> {
             Cn::K { name, .. } => { if !name.is_empty() { match named.get(name.as_str()) { Some(v) => { let v = *v; join(&mut u, i, v) } None => { named.insert(name, i); } } } }
         }
     }
+    const SEG_CELL: f32 = 5.0;
+    let mut seg_grid: HashMap<(i32, i32), Vec<usize>> = HashMap::with_capacity(segs.len());
+    for (si, &(_, _, _, _, _, x0, x1, y0, y1)) in segs.iter().enumerate() {
+        let (cx0, cx1) = ((x0 / SEG_CELL).floor() as i32, (x1 / SEG_CELL).floor() as i32);
+        let (cy0, cy1) = ((y0 / SEG_CELL).floor() as i32, (y1 / SEG_CELL).floor() as i32);
+        for cx in cx0..=cx1 { for cy in cy0..=cy1 { seg_grid.entry((cx, cy)).or_default().push(si); } }
+    }
     for &(i, px, py) in &qs {
-        for &(s, ax, ay, bx, by, x0, x1, y0, y1) in &segs {
-            if px >= x0 && px <= x1 && py >= y0 && py <= y1 && i != s && along(px, py, ax, ay, bx, by) { join(&mut u, i, s) }
+        let cell = ((px / SEG_CELL).floor() as i32, (py / SEG_CELL).floor() as i32);
+        if let Some(cands) = seg_grid.get(&cell) {
+            for &si in cands {
+                let (s, ax, ay, bx, by, x0, x1, y0, y1) = segs[si];
+                if px >= x0 && px <= x1 && py >= y0 && py <= y1 && i != s && along(px, py, ax, ay, bx, by) { join(&mut u, i, s) }
+            }
         }
     }
     let mut first: HashMap<u32, String> = HashMap::new();
@@ -589,11 +600,16 @@ pub fn items(fs: &[&[u8]], par: &dyn Fn(usize, &(dyn Fn(usize) -> Vec<Item> + Sy
     let lb = first(fs, b"lib_symbols");
     let lx = parse(lb);
     let lib = lib_table(&lx);
-    // Conn.things: each later form's things go before the earlier ones'
+    // Parse connectivity-relevant forms once and reuse their AST in the draw pass below (eliminates double parse).
+    let mut parsed_forms: Vec<Option<Sx>> = (0..fs.len()).map(|_| None).collect();
     let mut cs: Vec<Cn> = vec![];
     for (n, f) in fs.iter().enumerate().rev() {
         let i = form_index(head(f));
-        if matches!(i, 0 | 3 | 5 | 6 | 7 | 15 | 16) { let x = parse(f); conn_form(&mut cs, i, &x, board::key(&x, || format!("n{n}")), &lib) }
+        if matches!(i, 0 | 3 | 5 | 6 | 7 | 15 | 16) {
+            let x = parse(f);
+            conn_form(&mut cs, i, &x, board::key(&x, || format!("n{n}")), &lib);
+            parsed_forms[n] = Some(x);
+        }
     }
     let (lsig, nets) = (board::hash(lb, board::FNV), conn_of(&cs));
     drop(cs);
@@ -603,9 +619,13 @@ pub fn items(fs: &[&[u8]], par: &dyn Fn(usize, &(dyn Fn(usize) -> Vec<Item> + Sy
         let i = form_index(head(f));
         let mut o = vec![];
         if i == 99 { return o }
-        let x = parse(f);
         let h = board::hash(f, board::FNV);
-        form(&mut o, i, &x, &board::key(&x, || format!("n{n}")), if i == 15 { h ^ lsig } else { h }, &ctx);
+        if let Some(ref x) = parsed_forms[n] {
+            form(&mut o, i, x, &board::key(x, || format!("n{n}")), if i == 15 { h ^ lsig } else { h }, &ctx);
+        } else {
+            let x = parse(f);
+            form(&mut o, i, &x, &board::key(&x, || format!("n{n}")), if i == 15 { h ^ lsig } else { h }, &ctx);
+        }
         o
     };
     let mut per = par(fs.len(), &one);

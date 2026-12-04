@@ -284,13 +284,53 @@ impl PartialOrd for Node { fn partial_cmp(&self, o: &Self) -> Option<std::cmp::O
 
 fn find(u: &mut Vec<usize>, mut i: usize) -> usize { while u[i] != i { u[i] = u[u[i]]; i = u[i] } i }
 
+#[derive(Default)]
+struct AstarScratch {
+    cost: Vec<f32>,
+    from: Vec<u32>,
+    how: Vec<u8>,
+    gen: Vec<u32>,
+    cur_gen: u32,
+}
+impl AstarScratch {
+    fn reset(&mut self, states: usize) {
+        self.cur_gen = self.cur_gen.wrapping_add(1);
+        if self.cur_gen == 0 {
+            self.cur_gen = 1;
+            self.gen.fill(0);
+        }
+        if self.gen.len() < states {
+            self.cost.resize(states, f32::MAX);
+            self.from.resize(states, u32::MAX);
+            self.how.resize(states, 0);
+            self.gen.resize(states, 0);
+        }
+    }
+    #[inline]
+    fn get_cost(&self, s: usize) -> f32 {
+        if self.gen[s] == self.cur_gen { self.cost[s] } else { f32::MAX }
+    }
+    #[inline]
+    fn set(&mut self, s: usize, c: f32, prev: u32, via_how: u8) {
+        self.gen[s] = self.cur_gen;
+        self.cost[s] = c;
+        self.from[s] = prev;
+        self.how[s] = via_how;
+    }
+}
+
 /// Connect everything of `net` that is not connected yet, with tracks `o.width` wide that keep the clearance of the net's class (and
 /// of each neighbour's) to all other copper, holes and the board's edge. What was routed joins the board (the next net sees it).
 /// Err names what is still apart when no way was found; the copper routed before that stays in `Routed` of the error's first field.
 pub fn route_net(b: &mut Board, net: &str, o: &Opts) -> Result<Routed, (Routed, String)> {
     let mut out = Routed::default();
+    let mut pad_counts: HashMap<String, usize> = HashMap::new();
+    for it in &b.items {
+        if it.kind == Kind::Pad { *pad_counts.entry(it.of.0.clone()).or_insert(0) += 1; }
+    }
+    let mut scratch = AstarScratch::default();
     for _ in 0..64 {
-        match step(b, net, o) { Ok(None) => return Ok(out), Err(e) => return Err((out, e)),
+        match step(b, net, o, &pad_counts, &mut scratch) { Ok(None) => return Ok(out), Err(e) => return Err((out, e)),
             Ok(Some(r)) => { for (a, z, l) in &r.tracks { b.items.push(Item { shape: Shape::Capsule(*a, *z, o.width / 2.0), layers: 1 << l, net: net.into(), kind: Kind::Track, of: Default::default(), smd: false }) }
                 for (p, s) in &r.vias { b.items.push(Item { shape: Shape::Circle(*p, s.size / 2.0), layers: (s.from..=s.to).fold(0, |m, i| m | 1 << i), net: net.into(), kind: Kind::Via, of: Default::default(), smd: false }) }
                 out.length += r.length; out.tracks.extend(r.tracks); out.vias.extend(r.vias) } }
@@ -302,9 +342,10 @@ fn name(it: &Item, layers: &[String]) -> String {
     match it.kind { Kind::Pad => format!("{}.{}", it.of.0, it.of.1), Kind::Via => { let c = it.shape.anchor(P(0.0, 0.0)); format!("the via at {:.3},{:.3}", c.0, c.1) }, _ => { let c = it.shape.anchor(P(0.0, 0.0)); format!("the track near {:.3},{:.3} on {l}", c.0, c.1) } }
 }
 /// One connection: from the net's first group of joined copper to the nearest other group. None: the net is all one group.
-fn step(b: &Board, net: &str, o: &Opts) -> Result<Option<Routed>, String> {
+fn step(b: &Board, net: &str, o: &Opts, pad_counts: &HashMap<String, usize>, scratch: &mut AstarScratch) -> Result<Option<Routed>, String> {
     let own: Vec<usize> = (0..b.items.len()).filter(|i| b.items[*i].net == net && matches!(b.items[*i].kind, Kind::Pad | Kind::Track | Kind::Via)).collect();
     if own.len() < 2 { return if own.is_empty() { Err(format!("no pad, track or via is on net `{net}`")) } else { Ok(None) } }
+    let own_idx: HashMap<usize, usize> = own.iter().enumerate().map(|(me, &k)| (k, me)).collect();
     let clr = b.net_clearance(net); let nl = b.layers.len();
     // the layers to route on: asked for, else every copper layer that is not a plane (the net's own layers always)
     let padl = own.iter().fold(0u64, |m, i| m | b.items[*i].layers);
@@ -336,7 +377,7 @@ fn step(b: &Board, net: &str, o: &Opts) -> Result<Option<Routed>, String> {
         for (k, it) in b.items.iter().enumerate() {
             let ib = it.shape.bbox(); if ib.2 < region.0 - 1.0 || ib.0 > region.2 + 1.0 || ib.3 < region.1 - 1.0 || ib.1 > region.3 + 1.0 { continue }
             if it.net == net && matches!(it.kind, Kind::Pad | Kind::Track | Kind::Via) {
-                let me = own.iter().position(|x| *x == k).unwrap(); let (cx0, cy0, cx1, cy1) = gr.cells(ib, 0.0);
+                let me = own_idx[&k]; let (cx0, cy0, cx1, cy1) = gr.cells(ib, 0.0);
                 for l in 0..nl { if it.layers & 1 << l == 0 { continue }
                     for cy in cy0..=cy1 { for cx in cx0..=cx1 { let c = cy * gr.nx + cx; if it.shape.dist(gr.at(c)) > 0.0 { continue }
                         let cell = &mut gr.own[l * n + c]; if *cell != 0 { let (a, z) = (find(&mut uf, *cell as usize - 1), find(&mut uf, me)); uf[a] = z } *cell = me as u32 + 1;
@@ -356,7 +397,7 @@ fn step(b: &Board, net: &str, o: &Opts) -> Result<Option<Routed>, String> {
             let pb = Shape::Poly(poly.clone()).bbox(); if poly.len() < 3 || pb.2 < region.0 || pb.0 > region.2 || pb.3 < region.1 || pb.1 > region.3 { continue }
             let mut cells = vec![]; scan(&gr, poly, |c| cells.push(c)); for c in cells { gr.block[l * n + c] |= POUR } }
         // under a part with eight pads or more (an IC): a drilled via there costs more (kept on the first layer's cells: a drilled via is in every layer)
-        for (r, _, poly) in &b.courtyards { if b.items.iter().filter(|i| i.kind == Kind::Pad && i.of.0 == *r).count() < 8 { continue }
+        for (r, _, poly) in &b.courtyards { if pad_counts.get(r).copied().unwrap_or(0) < 8 { continue }
             let pb = Shape::Poly(poly.clone()).bbox(); if poly.len() < 3 || pb.2 < region.0 || pb.0 > region.2 || pb.3 < region.1 || pb.1 > region.3 { continue }
             let mut cells = vec![]; scan(&gr, poly, |c| cells.push(c)); for c in cells { gr.block[c] |= COURT } }
         // copper of the net's own zones joins what stands on it
@@ -370,14 +411,14 @@ fn step(b: &Board, net: &str, o: &Opts) -> Result<Option<Routed>, String> {
         // the target's box, for the search's estimate
         let tb = (0..own.len()).filter(|i| roots[*i] != src).map(|i| b.items[own[i]].shape.bbox()).fold((f64::MAX, f64::MAX, f64::MIN, f64::MIN), |m, x| (m.0.min(x.0), m.1.min(x.1), m.2.max(x.2), m.3.max(x.3)));
         let est = |p: P| { let (dx, dy) = ((tb.0 - p.0).max(p.0 - tb.2).max(0.0), (tb.1 - p.1).max(p.1 - tb.3).max(0.0)); (dx.max(dy) + 0.4142 * dx.min(dy)) as f32 };
-        let states = n * nl * 8; let mut cost = vec![f32::MAX; states]; let mut from = vec![u32::MAX; states]; let mut how = vec![0u8; states]; let mut heap = BinaryHeap::new();
+        let states = n * nl * 8; scratch.reset(states); let mut heap = BinaryHeap::new();
         // start: every free cell of the source group, as a move in no direction yet (kept as all eight directions at once)
         for l in 0..nl { if route & 1 << l == 0 { continue } for c in 0..n { let id = gr.own[l * n + c]; if id != 0 && roots[id as usize - 1] == src && gr.block[l * n + c] & TRACK == 0 {
-            for d in 0..8 { let s = (l * n + c) * 8 + d; cost[s] = 0.0; heap.push(Node(est(gr.at(c)), s as u32)) } } } }
+            for d in 0..8 { let s = (l * n + c) * 8 + d; scratch.set(s, 0.0, u32::MAX, 0); heap.push(Node(est(gr.at(c)), s as u32)) } } } }
         if heap.is_empty() { last = format!("{what}: the net's copper there has no room for a {} mm track at {clr} mm clearance", o.width); continue }
         let (mut goal, mut pops) = (None, 0usize);
         while let Some(Node(f, s)) = heap.pop() {
-            let s = s as usize; let (lc, d) = (s / 8, s % 8); let (l, c) = (lc / n, lc % n); let gc = cost[s];
+            let s = s as usize; let (lc, d) = (s / 8, s % 8); let (l, c) = (lc / n, lc % n); let gc = scratch.get_cost(s);
             if f > gc + est(gr.at(c)) + 1e-3 { continue }
             let id = gr.own[lc]; if id != 0 && roots[id as usize - 1] != src { goal = Some(s); break }
             pops += 1; if pops > 8_000_000 { break }
@@ -389,7 +430,7 @@ fn step(b: &Board, net: &str, o: &Opts) -> Result<Option<Routed>, String> {
                 let c2 = y as usize * gr.nx + x as usize; if gr.block[l * n + c2] & TRACK != 0 { continue }
                 let fl = gr.block[l * n + c2]; let stepc = if dx * dy != 0 { 1.4142 * g } else { g } as f32 * lm[l] * if fl & POUR != 0 { 3.0 } else { 1.0 } * if fl & NEAR != 0 { 1.08 } else { 1.0 };
                 let nc = gc + stepc + if gc > 0.0 { [0.0, 0.08, 0.35][turn as usize] } else { 0.0 }; let s2 = (l * n + c2) * 8 + nd;
-                if nc < cost[s2] { cost[s2] = nc; from[s2] = s as u32; how[s2] = 0; heap.push(Node(nc + est(gr.at(c2)), s2 as u32)) }
+                if nc < scratch.get_cost(s2) { scratch.set(s2, nc, s as u32, 0); heap.push(Node(nc + est(gr.at(c2)), s2 as u32)) }
             }
             for (si, sp) in spans.iter().enumerate().take(250) { if l < sp.from || l > sp.to { continue }
                 if (sp.from..=sp.to).any(|k| gr.block[k * n + c] & (if sp.ty == "VT_MICRO" { UVIA } else { VIA | OWNPAD }) != 0) { continue }
@@ -398,19 +439,30 @@ fn step(b: &Board, net: &str, o: &Opts) -> Result<Option<Routed>, String> {
                     if sp.ty == "VT_MICRO" && !(l2 == sp.from || l2 == sp.to) { continue }
                     if sp.ty == "VT_MICRO" && !(l == sp.from || l == sp.to) { continue }
                     // a via costs its detour's worth, more the more layers it drills through
-                    let nc = gc + 1.0 + 0.4 * (sp.to - sp.from) as f32 + rare[si] + if sp.ty != "VT_MICRO" && gr.block[c] & COURT != 0 { 3.0 } else { 0.0 }; for nd in 0..8 { let s2 = (l2 * n + c) * 8 + nd; if nc < cost[s2] { cost[s2] = nc; from[s2] = s as u32; how[s2] = si as u8 + 1; heap.push(Node(nc + est(gr.at(c)), s2 as u32)) } } } }
+                    let nc = gc + 1.0 + 0.4 * (sp.to - sp.from) as f32 + rare[si] + if sp.ty != "VT_MICRO" && gr.block[c] & COURT != 0 { 3.0 } else { 0.0 }; for nd in 0..8 { let s2 = (l2 * n + c) * 8 + nd; if nc < scratch.get_cost(s2) { scratch.set(s2, nc, s as u32, si as u8 + 1); heap.push(Node(nc + est(gr.at(c)), s2 as u32)) } } } }
         }
         let Some(goal) = goal else { last = format!("{what}: no way for a {} mm track at {clr} mm clearance{}", o.width, if spans.is_empty() { " without vias" } else { "" }); continue };
         // the way back, as (point, layer)
         let mut path: Vec<(P, usize)> = vec![]; let mut via_at: HashMap<usize, usize> = HashMap::new(); let mut s = goal;
-        loop { let lc = s / 8; path.push((gr.at(lc % n), lc / n)); if how[s] != 0 { via_at.insert(path.len() - 1, how[s] as usize - 1); } if from[s] == u32::MAX { break } s = from[s] as usize }
+        loop { let lc = s / 8; path.push((gr.at(lc % n), lc / n)); if scratch.how[s] != 0 { via_at.insert(path.len() - 1, scratch.how[s] as usize - 1); } if scratch.from[s] == u32::MAX { break } s = scratch.from[s] as usize }
         // (indices counted from the goal: turned round with the path)
         let last = path.len() - 1; let via_at: HashMap<usize, usize> = via_at.into_iter().map(|(k, v)| (last - k, v)).collect();
         path.reverse();
         // each end joins the copper it stands on at that copper's own point (a pad's centre, a track's centre line) when the short way there is clear
-        let clear = |a: P, z: P, l: usize| { let k = (a.dist(z) / (g / 2.0)).ceil().max(1.0) as usize;
+        let clear = |a: P, z: P, l: usize| {
+            let (x0, y0, x1, y1) = (a.0.min(z.0), a.1.min(z.1), a.0.max(z.0), a.1.max(z.1));
+            let near_end: Vec<(&Item, f64)> = b.items.iter().filter_map(|it| {
+                if it.net == net || it.layers & 1 << l == 0 || it.kind == Kind::KeepVias { return None }
+                let need = o.width / 2.0 + b.clr(clr, it) - 1e-6;
+                let ib = it.shape.bbox();
+                if ib.2 < x0 - need || ib.0 > x1 + need || ib.3 < y0 - need || ib.1 > y1 + need { return None }
+                Some((it, need))
+            }).collect();
+            if near_end.is_empty() { return true }
+            let k = (a.dist(z) / (g / 2.0)).ceil().max(1.0) as usize;
             (0..=k).all(|i| { let p = P(a.0 + (z.0 - a.0) * i as f64 / k as f64, a.1 + (z.1 - a.1) * i as f64 / k as f64);
-                b.items.iter().all(|it| it.net == net || it.layers & 1 << l == 0 || it.kind == Kind::KeepVias || it.shape.dist(p) >= o.width / 2.0 + b.clr(clr, it) - 1e-6) }) };
+                near_end.iter().all(|(it, need)| it.shape.dist(p) >= *need) })
+        };
         let join = |(p, l): (P, usize)| -> Option<P> { let id = gr.own[l * n + (((p.1 - gr.y0) / g).round() as usize) * gr.nx + ((p.0 - gr.x0) / g).round() as usize]; if id == 0 { return None }
             let a = b.items[own[id as usize - 1]].shape.anchor(p); (a != p && clear(p, a, l)).then_some(a) };
         let (head, tail) = (join(path[0]), join(*path.last().unwrap()));
@@ -422,10 +474,58 @@ fn step(b: &Board, net: &str, o: &Opts) -> Result<Option<Routed>, String> {
         // pulled tight: the grid's small steps become one or two straight tracks (0, 45 or 90 degrees) wherever those keep the clearance
         // and a little over it, and no corner is made sharper than a right angle
         let pb = pts.iter().fold((f64::MAX, f64::MAX, f64::MIN, f64::MIN), |m, (p, _)| (m.0.min(p.0), m.1.min(p.1), m.2.max(p.0), m.3.max(p.1)));
-        let by: Vec<&Item> = b.items.iter().filter(|it| it.net != net && it.kind != Kind::KeepVias && { let ib = it.shape.bbox(); ib.0 < pb.2 + 1.0 && ib.2 > pb.0 - 1.0 && ib.1 < pb.3 + 1.0 && ib.3 > pb.1 - 1.0 }).collect();
-        let free = |a: P, z: P, l: usize, extra: f64| { let k = (a.dist(z) / (g / 2.0)).ceil().max(1.0) as usize;
-            (0..=k).all(|i| { let p = P(a.0 + (z.0 - a.0) * i as f64 / k as f64, a.1 + (z.1 - a.1) * i as f64 / k as f64);
-                by.iter().all(|it| it.layers & 1 << l == 0 || it.shape.dist(p) >= o.width / 2.0 + if matches!(it.kind, Kind::KeepTracks) { 0.0 } else { b.clr(clr, it) + extra } - 1e-6) }) };
+        let by: Vec<(&Item, (f64, f64, f64, f64), f64)> = b.items.iter().filter_map(|it| {
+            if it.net == net || it.kind == Kind::KeepVias { return None }
+            let ib = it.shape.bbox();
+            if ib.0 < pb.2 + 1.0 && ib.2 > pb.0 - 1.0 && ib.1 < pb.3 + 1.0 && ib.3 > pb.1 - 1.0 {
+                let base_need = o.width / 2.0 + if matches!(it.kind, Kind::KeepTracks) { 0.0 } else { b.clr(clr, it) };
+                Some((it, ib, base_need))
+            } else { None }
+        }).collect();
+        const BY_CELL: f64 = 2.0;
+        let mut by_grid: HashMap<(i64, i64), Vec<usize>> = HashMap::new();
+        for (idx, (_, ib, base_need)) in by.iter().enumerate() {
+            let pad = base_need + 0.05;
+            let (x0, x1) = (((ib.0 - pad) / BY_CELL).floor() as i64, ((ib.2 + pad) / BY_CELL).floor() as i64);
+            let (y0, y1) = (((ib.1 - pad) / BY_CELL).floor() as i64, ((ib.3 + pad) / BY_CELL).floor() as i64);
+            for cx in x0..=x1 { for cy in y0..=y1 { by_grid.entry((cx, cy)).or_default().push(idx); } }
+        }
+        let mut seen_by = vec![0u32; by.len()];
+        let mut seen_gen = 0u32;
+        let mut seg_cands: Vec<usize> = Vec::new();
+        let mut free = |a: P, z: P, l: usize, extra: f64| {
+            seen_gen = seen_gen.wrapping_add(1);
+            if seen_gen == 0 { seen_gen = 1; seen_by.fill(0); }
+            seg_cands.clear();
+            let (sx0, sy0, sx1, sy1) = (a.0.min(z.0), a.1.min(z.1), a.0.max(z.0), a.1.max(z.1));
+            let (cx0, cx1) = ((sx0 / BY_CELL).floor() as i64, (sx1 / BY_CELL).floor() as i64);
+            let (cy0, cy1) = ((sy0 / BY_CELL).floor() as i64, (sy1 / BY_CELL).floor() as i64);
+            for cx in cx0..=cx1 {
+                for cy in cy0..=cy1 {
+                    if let Some(idxs) = by_grid.get(&(cx, cy)) {
+                        for &idx in idxs {
+                            if seen_by[idx] == seen_gen { continue }
+                            seen_by[idx] = seen_gen;
+                            let (it, ib, base_need) = by[idx];
+                            if it.layers & 1 << l == 0 { continue }
+                            let need = base_need + if matches!(it.kind, Kind::KeepTracks) { 0.0 } else { extra } - 1e-6;
+                            if ib.2 < sx0 - need || ib.0 > sx1 + need || ib.3 < sy0 - need || ib.1 > sy1 + need { continue }
+                            seg_cands.push(idx);
+                        }
+                    }
+                }
+            }
+            if seg_cands.is_empty() { return true }
+            let k = (a.dist(z) / (g / 2.0)).ceil().max(1.0) as usize;
+            (0..=k).all(|i| {
+                let p = P(a.0 + (z.0 - a.0) * i as f64 / k as f64, a.1 + (z.1 - a.1) * i as f64 / k as f64);
+                seg_cands.iter().all(|&idx| {
+                    let (it, _, base_need) = by[idx];
+                    let need = base_need + if matches!(it.kind, Kind::KeepTracks) { 0.0 } else { extra } - 1e-6;
+                    it.shape.dist(p) >= need
+                })
+            })
+        };
         let dirv = |p: P, q: P| { let d = q.sub(p); let n = d.len().max(1e-12); P(d.0 / n, d.1 / n) };
         let turn_ok = |u: Option<P>, v: P| u.map_or(true, |u| u.0 * v.0 + u.1 * v.1 >= -1e-6);
         let ways = |a: P, z: P| -> Vec<Vec<P>> { let (dx, dy) = (z.0 - a.0, z.1 - a.1);
@@ -467,8 +567,21 @@ pub fn place(b: &Board, reference: &str, pad: &str, at: P, to: P, within: f64, t
     let mine: Vec<&Item> = b.items.iter().filter(|i| i.kind == Kind::Pad && i.of.0 == reference).collect();
     let anchor = mine.iter().find(|i| i.of.1 == pad).ok_or(format!("{reference} has no pad `{pad}`"))?.shape.anchor(P(0.0, 0.0));
     let yards: Vec<&(String, u64, Vec<P>)> = b.courtyards.iter().filter(|c| c.0 == reference).collect();
+    let yard_reach = yards.iter().flat_map(|y| y.2.iter()).map(|p| p.dist(at)).fold(0.0, f64::max);
     let reach = within + mine.iter().map(|i| { let bb = i.shape.bbox(); (bb.2 - bb.0).max(bb.3 - bb.1) }).fold(0.0, f64::max) + 0.5;
-    let near: Vec<&Item> = b.items.iter().filter(|i| !(i.kind == Kind::Pad && i.of.0 == reference) && matches!(i.kind, Kind::Pad | Kind::Track | Kind::Via | Kind::Hole | Kind::Edge) && { let bb = i.shape.bbox(); bb.0 < to.0 + reach + 3.0 && bb.2 > to.0 - reach - 3.0 && bb.1 < to.1 + reach + 3.0 && bb.3 > to.1 - reach - 3.0 }).collect();
+    let c_reach = reach.max(within + yard_reach + 2.0) + 3.0;
+    let poly_bb = |ps: &[P]| ps.iter().fold((f64::MAX, f64::MAX, f64::MIN, f64::MIN), |m, p| (m.0.min(p.0), m.1.min(p.1), m.2.max(p.0), m.3.max(p.1)));
+    let bb_overlap = |a: (f64, f64, f64, f64), b: (f64, f64, f64, f64)| a.0 <= b.2 && a.2 >= b.0 && a.1 <= b.3 && a.3 >= b.1;
+    let other_yards: Vec<(&(String, u64, Vec<P>), (f64, f64, f64, f64))> = b.courtyards.iter().filter_map(|o| {
+        if o.0 == reference { return None }
+        let ob = poly_bb(&o.2);
+        if ob.0 < to.0 + c_reach && ob.2 > to.0 - c_reach && ob.1 < to.1 + c_reach && ob.3 > to.1 - c_reach { Some((o, ob)) } else { None }
+    }).collect();
+    let near: Vec<(&Item, (f64, f64, f64, f64))> = b.items.iter().filter_map(|i| {
+        if (i.kind == Kind::Pad && i.of.0 == reference) || !matches!(i.kind, Kind::Pad | Kind::Track | Kind::Via | Kind::Hole | Kind::Edge) { return None }
+        let bb = i.shape.bbox();
+        if bb.0 < to.0 + reach + 3.0 && bb.2 > to.0 - reach - 3.0 && bb.1 < to.1 + reach + 3.0 && bb.3 > to.1 - reach - 3.0 { Some((i, bb)) } else { None }
+    }).collect();
     let step = 0.05; let k = (within / step).ceil() as i32; let mut cands: Vec<(f64, f64, P)> = vec![];
     for t in turns { for iy in -k..=k { for ix in -k..=k { let goal = P(to.0 + ix as f64 * step, to.1 + iy as f64 * step); let d = goal.dist(to); if d > within { continue }
         // the pad lands on `goal`: the part turns about `at`, then moves
@@ -479,21 +592,21 @@ pub fn place(b: &Board, reference: &str, pad: &str, at: P, to: P, within: f64, t
     'c: for (_, t, by0) in cands {
         // a courtyard that overlaps another is pushed out of it the shortest way (a slot between two parts is found so), six times at most
         let mut by = by0; let mut last: Option<P> = None;
-        for y in &yards { for round in 0..7 { let mv: Vec<P> = Shape::Poly(y.2.clone()).moved(at, t, by).corners();
-            let Some((o, out)) = b.courtyards.iter().filter(|o| o.0 != reference && o.1 & y.1 != 0).find_map(|o| push_out(&mv, &o.2).map(|v| (o, v))) else { break };
+        for y in &yards { for round in 0..7 { let mv: Vec<P> = Shape::Poly(y.2.clone()).moved(at, t, by).corners(); let mbb = poly_bb(&mv);
+            let Some((o, out)) = other_yards.iter().filter(|(o, ob)| o.1 & y.1 != 0 && bb_overlap(mbb, *ob)).find_map(|(o, _)| push_out(&mv, &o.2).map(|v| (*o, v))) else { break };
             if round == 6 { *why.entry(format!("its courtyard would overlap {}'s", o.0)).or_default() += 1; continue 'c }
             let l = out.len().max(1e-9); last = Some(P(out.0 / l, out.1 / l)); by = P(by.0 + out.0 * (1.0 + 0.002 / l), by.1 + out.1 * (1.0 + 0.002 / l)) } }
         // pushed out of one part and close to the next (a slot): stand in the slot's middle, where the pads' gaps are even
-        if let (Some(u), Some(y)) = (last, yards.first()) { let free = |s: f64| { let mv: Vec<P> = Shape::Poly(y.2.clone()).moved(at, t, P(by.0 + u.0 * s, by.1 + u.1 * s)).corners(); !b.courtyards.iter().any(|o| o.0 != reference && o.1 & y.1 != 0 && overlap(&mv, &o.2)) };
+        if let (Some(u), Some(y)) = (last, yards.first()) { let free = |s: f64| { let mv: Vec<P> = Shape::Poly(y.2.clone()).moved(at, t, P(by.0 + u.0 * s, by.1 + u.1 * s)).corners(); let mbb = poly_bb(&mv); !other_yards.iter().any(|(o, ob)| o.1 & y.1 != 0 && bb_overlap(mbb, *ob) && overlap(&mv, &o.2)) };
             let room = (1..=100).map(|k| k as f64 * 0.001).take_while(|s| free(*s)).last().unwrap_or(0.0); if room < 0.0995 { by = P(by.0 + u.0 * room / 2.0, by.1 + u.1 * room / 2.0) } }
         let d = { let (s, co) = t.to_radians().sin_cos(); let rel = anchor.sub(at); P(at.0 + rel.0 * co + rel.1 * s + by.0, at.1 - rel.0 * s + rel.1 * co + by.1).dist(to) };
         if d > within { *why.entry("the free places next to it are farther".to_string()).or_default() += 1; continue }
         // a pad too near other copper moves off it by what is missing (a track between a part's own pads leaves a few hundredths), five times at most
-        let yard_free = |by: P| yards.iter().all(|y| { let mv: Vec<P> = Shape::Poly(y.2.clone()).moved(at, t, by).corners(); !b.courtyards.iter().any(|o| o.0 != reference && o.1 & y.1 != 0 && overlap(&mv, &o.2)) });
+        let yard_free = |by: P| yards.iter().all(|y| { let mv: Vec<P> = Shape::Poly(y.2.clone()).moved(at, t, by).corners(); let mbb = poly_bb(&mv); !other_yards.iter().any(|(o, ob)| o.1 & y.1 != 0 && bb_overlap(mbb, *ob) && overlap(&mv, &o.2)) });
         let worst = |by: P| -> Option<(f64, P, String)> { let mut w: Option<(f64, P, String)> = None;
             for p in &mine { let sh = p.shape.moved(at, t, by); let bb = sh.bbox(); let own = b.net_clearance(&p.net); let mut pts: Option<Vec<P>> = None;
-                for o in &near { if o.layers & p.layers == 0 || (o.net == p.net && !o.net.is_empty() && o.kind != Kind::Hole && o.kind != Kind::Edge) { continue }
-                    let need = b.clr(own, o) + 0.0005; let ob = o.shape.bbox(); if ob.0 > bb.2 + need || ob.2 < bb.0 - need || ob.1 > bb.3 + need || ob.3 < bb.1 - need { continue }
+                for &(o, ob) in &near { if o.layers & p.layers == 0 || (o.net == p.net && !o.net.is_empty() && o.kind != Kind::Hole && o.kind != Kind::Edge) { continue }
+                    let need = b.clr(own, o) + 0.0005; if ob.0 > bb.2 + need || ob.2 < bb.0 - need || ob.1 > bb.3 + need || ob.3 < bb.1 - need { continue }
                     let pts = pts.get_or_insert_with(|| sh.samples(0.04));
                     for q in pts.iter().copied().chain([o.shape.anchor(pts[0])].into_iter().filter(|a| sh.dist(*a) == 0.0)) { let d0 = o.shape.dist(q); if d0 < need && w.as_ref().map_or(true, |x| need - d0 > x.0) {
                         let e = 1e-4; let gr = P(o.shape.dist(P(q.0 + e, q.1)) - o.shape.dist(P(q.0 - e, q.1)), o.shape.dist(P(q.0, q.1 + e)) - o.shape.dist(P(q.0, q.1 - e))); let l = gr.len();
