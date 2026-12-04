@@ -496,7 +496,7 @@ impl Hub {
             if e["$"].as_str() == Some("SettingSet") {
                 if let Some(k) = e["key"].as_str() {
                     if cache.len() > 2048 && !cache.contains_key(k) { cache.clear(); }
-                    cache.insert(k.to_string(), e["value"].as_str().map(str::to_string));
+                    cache.insert(k.to_string(), e["value"].as_str().filter(|v| !v.is_empty()).map(str::to_string));
                 }
             }
         }
@@ -510,7 +510,7 @@ impl Hub {
             let seq = self.model.read().await.setting_seq(key);
             seq.and_then(|s| self.store.get(s as usize - 1).ok())
                 .and_then(|l| serde_json::from_str::<Value>(&l).ok())
-                .and_then(|v| v["value"].as_str().map(str::to_string))
+                .and_then(|v| v["value"].as_str().filter(|s| !s.is_empty()).map(str::to_string))
         };
         let mut cache = self.settings_cache.write().unwrap();
         if cache.len() > 2048 { cache.clear(); }
