@@ -271,6 +271,37 @@ pub fn decode_message(t: &MessageDescriptor, bytes: &[u8]) -> Result<Value, Stri
 struct Built { m: DynamicMessage, bad: Option<String> } // bad: what verify would say; a failed fromObject (Err) comes first
 fn is_object(v: &Value) -> bool { v.is_object() || v.is_array() } // util.isObject
 
+struct MsgMeta {
+    desc: MessageDescriptor,
+    sorted_fields: Vec<FieldDescriptor>,
+    known_names: HashSet<String>,
+}
+
+fn msg_meta(t: &MessageDescriptor) -> std::rc::Rc<MsgMeta> {
+    thread_local! {
+        static CACHE: std::cell::RefCell<HashMap<String, std::rc::Rc<MsgMeta>>> =
+            std::cell::RefCell::new(HashMap::new());
+    }
+    CACHE.with(|c| {
+        let mut map = c.borrow_mut();
+        if let Some(hit) = map.get(t.full_name()) {
+            if hit.desc == *t { return hit.clone(); }
+        }
+        let mut sorted_fields: Vec<FieldDescriptor> = t.fields().collect();
+        sorted_fields.sort_by_key(|f| f.number());
+        let mut known_names = HashSet::with_capacity(sorted_fields.len() * 2 + 1);
+        known_names.insert("@type".to_string());
+        for f in &sorted_fields {
+            known_names.insert(f.name().to_string());
+            known_names.insert(f.json_name().to_string());
+        }
+        let meta = std::rc::Rc::new(MsgMeta { desc: t.clone(), sorted_fields, known_names });
+        if map.len() > 2048 { map.clear(); }
+        map.insert(t.full_name().to_string(), meta.clone());
+        meta
+    })
+}
+
 fn from_object(t: &MessageDescriptor, d: &Value, q: usize) -> Result<Built, String> {
     if t.full_name() == ANY { return any_from(t, d, q) }
     plain_from(t, d, q)
@@ -278,22 +309,26 @@ fn from_object(t: &MessageDescriptor, d: &Value, q: usize) -> Result<Built, Stri
 fn plain_from(t: &MessageDescriptor, d: &Value, q: usize) -> Result<Built, String> {
     if !is_object(d) { return Err(format!(".{}: object expected", t.full_name())) }
     if q > LIMIT { return Err("max depth exceeded".into()) }
+    let meta = msg_meta(t);
     // a field the description does not know is an error, never dropped: a field newer than the description in use (RunAction's `frame`
     // before the runtime's api.desc is loaded) would otherwise be sent without it and the request run differently (Nov 14)
     // (an Any of a type the description does not know keeps its fields as protobufjs does: they are that type's, not unknown ones)
     if let Some(o) = d.as_object().filter(|_| t.full_name() != ANY) {
-        if let Some(k) = o.keys().find(|k| *k != "@type" && t.get_field_by_name(k).is_none() && !t.fields().any(|f| f.json_name() == k.as_str())) {
-            return Err(format!(".{}: unknown field \"{k}\" (not in this KiCad API description; known: {})", t.full_name(), t.fields().map(|f| f.name().to_string()).collect::<Vec<_>>().join(", ")))
+        if let Some(k) = o.keys().find(|k| !meta.known_names.contains(k.as_str())) {
+            return Err(format!(".{}: unknown field \"{k}\" (not in this KiCad API description; known: {})", t.full_name(), meta.sorted_fields.iter().map(|f| f.name()).collect::<Vec<_>>().join(", ")))
         }
     }
-    let mut m = DynamicMessage::new(t.clone()); let mut bad = None; let mut oneofs = HashSet::new();
-    for f in t.fields() {
+    let mut m = DynamicMessage::new(t.clone()); let mut bad = None; let mut oneofs: Option<HashSet<String>> = None;
+    for f in &meta.sorted_fields {
         let v = d.get(f.name()).unwrap_or(&Value::Null);
-        let got = if f.is_map() { map_from(&f, v, q)? } else if f.is_list() { list_from(&f, v, q)? } else { one_from(&f, &f.kind(), v, q)? };
+        let got = if f.is_map() { map_from(f, v, q)? } else if f.is_list() { list_from(f, v, q)? } else { one_from(f, &f.kind(), v, q)? };
         let Some((pv, b)) = got else { continue };
-        if let Some(o) = f.containing_oneof() { if !oneofs.insert(o.name().to_string()) && bad.is_none() { bad = Some(format!("{}: multiple values", o.name())) } }
+        if let Some(o) = f.containing_oneof() {
+            let set = oneofs.get_or_insert_with(HashSet::new);
+            if !set.insert(o.name().to_string()) && bad.is_none() { bad = Some(format!("{}: multiple values", o.name())) }
+        }
         if bad.is_none() { bad = b }
-        m.set_field(&f, pv);
+        m.set_field(f, pv);
     }
     Ok(Built { m, bad })
 }
@@ -443,12 +478,13 @@ fn js_string(v: &Value) -> String {
 
 fn to_object(m: &DynamicMessage, q: usize) -> Result<Value, String> {
     if q > LIMIT { return Err("max depth exceeded".into()) }
-    if m.descriptor().full_name() == ANY { if let Some(o) = any_to(m, q)? { return Ok(o) } }
-    let mut fields: Vec<FieldDescriptor> = m.descriptor().fields().collect(); fields.sort_by_key(|f| f.number());
+    let desc = m.descriptor();
+    if desc.full_name() == ANY { if let Some(o) = any_to(m, q)? { return Ok(o) } }
+    let meta = msg_meta(&desc);
     let mut d = Map::new();
-    for f in fields {
-        if !m.has_field(&f) { continue }
-        let v = m.get_field(&f); let k = f.kind();
+    for f in &meta.sorted_fields {
+        if !m.has_field(f) { continue }
+        let v = m.get_field(f); let k = f.kind();
         let out = match &*v {
             Pv::List(xs) => Value::Array(xs.iter().map(|x| value_to(&k, x, q)).collect::<Result<_, _>>()?),
             Pv::Map(xs) => {

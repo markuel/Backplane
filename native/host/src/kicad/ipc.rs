@@ -94,6 +94,7 @@ enum Msg {
     Info(oneshot::Sender<String>),
     Argv { project: String, env: Env, reply: oneshot::Sender<String> },
     ReadySock { project: String, reply: oneshot::Sender<Option<(String, u64)>> },
+    Pid { project: String, reply: oneshot::Sender<u32> },
     Invalidate { project: String, launch_gen: u64, why: String, reply: oneshot::Sender<bool> },
     Clear,
     Line(u64, Value),
@@ -633,6 +634,10 @@ impl Actor {
                 let s = self.srv(&project);
                 let out = (matches!(s.state.as_str(), "ready" | "unresponsive") && !s.sock.is_empty()).then(|| (s.sock, self.launch_gen(&project)));
                 let _ = reply.send(out);
+            }
+            Msg::Pid { project, reply } => {
+                self.reap_dead();
+                let _ = reply.send(self.pid_of(&project));
             }
             Msg::Invalidate { project, launch_gen, why, reply } => {
                 if self.launch_gen(&project) != launch_gen {
@@ -1388,6 +1393,28 @@ pub async fn retire(project: &str) -> Value {
     let (t, r) = oneshot::channel();
     if i.tx.send(Msg::Retire { project: project.into(), reply: t }).is_err() { return json!({"ok":true,"retired":false}) }
     r.await.unwrap_or_else(|_| json!({"ok":true,"retired":false}))
+}
+
+/// Gracefully retire a headless `kicad-cli api-server` after a saved edit if its memory commit has grown past the
+/// dynamic limit (`BACKPLANE_KICAD_RETIRE_MB`, or 1/3 of physical RAM clamped to 1536..=4096 MB). Never sends a signal.
+pub async fn retire_if_bloated(path: &str) {
+    let Some(i) = IPC.get() else { return };
+    let pro = pro_of(path);
+    if pro.is_empty() { return }
+    let limit_mb = std::env::var("BACKPLANE_KICAD_RETIRE_MB")
+        .ok()
+        .and_then(|s| s.parse::<u64>().ok())
+        .unwrap_or_else(|| (super::mem::total_mb().unwrap_or(12288) / 3).clamp(1536, 4096));
+    if limit_mb == 0 { return }
+    let (t, r) = oneshot::channel();
+    if i.tx.send(Msg::Pid { project: pro.clone(), reply: t }).is_err() { return }
+    let pid = tokio::time::timeout(Duration::from_millis(500), r).await.ok().and_then(|res| res.ok()).unwrap_or(0);
+    if let Some(mb) = super::mem::proc_commit_mb(pid) {
+        if mb >= limit_mb {
+            eprintln!("kicad ipc: retiring headless api-server pid {pid} ({mb} MB >= {limit_mb} MB limit) for {pro}");
+            let _ = retire(&pro).await;
+        }
+    }
 }
 
 /// KIpc.pro: the project of a path: the .kicad_pro itself, a project folder, or the one beside a board or schematic ("" for none).

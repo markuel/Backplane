@@ -29,6 +29,22 @@ pub fn proc_mb(pid: u32) -> Option<(u64, u64)> {
     None
 }
 
+/// Process memory footprint in MB for bloat/recycle checks: on Windows includes private pagefile commit
+/// (so heavily paged-out processes still report their real commit), elsewhere returns resident MB.
+pub fn proc_commit_mb(pid: u32) -> Option<u64> {
+    if pid == 0 { return None }
+    #[cfg(windows)]
+    unsafe {
+        use windows_sys::Win32::{Foundation::CloseHandle, System::{ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS}, Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_VM_READ}}};
+        let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_VM_READ, 0, pid); if h.is_null() { return None }
+        let mut c: PROCESS_MEMORY_COUNTERS = std::mem::zeroed(); c.cb = std::mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32;
+        let ok = GetProcessMemoryInfo(h, &mut c, c.cb) != 0; CloseHandle(h);
+        return ok.then(|| (c.WorkingSetSize.max(c.PagefileUsage) >> 20) as u64)
+    }
+    #[cfg(not(windows))]
+    { proc_mb(pid).map(|(rss, _)| rss) }
+}
+
 /// Memory a new program can have without the machine swapping, in MB: Linux MemAvailable; macOS free + inactive + purgeable pages, less
 /// speculative ones (free_count includes them; they are file cache read ahead); Windows the available physical memory.
 pub fn free_mb() -> Option<u64> {
