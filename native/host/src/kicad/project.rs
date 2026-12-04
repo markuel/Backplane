@@ -10,6 +10,10 @@ pub struct Files { pub pro: String, pub pcb: String, pub sch: String, pub all: V
 pub fn copies(l: &str) -> bool {
     l.starts_with("archive") || l.starts_with("build") || l.contains("backup") || matches!(l, "old" | "out" | "tmp" | "temp" | "staging" | "scratch" | "renders") || l.starts_with("output") || l.starts_with("export")
 }
+/// Heavy build/dependency directories that never hold canonical KiCad or Altium design projects.
+fn skip_dir(name: &str) -> bool {
+    name.starts_with('.') || name.ends_with("-backups") || matches!(name, "node_modules" | "target" | "dist" | "vendor" | "venv" | "__pycache__")
+}
 /// Files.found: every .kicad_pro, shallowest first after the copies flag, byte order, 50 at most.
 pub fn found(root: &Path) -> Vec<String> {
     fn walk(dir: &Path, rel: &str, depth: usize, out: &mut Vec<String>) {
@@ -18,7 +22,7 @@ pub fn found(root: &Path) -> Vec<String> {
             let Some(name) = e.file_name().to_str().map(str::to_string) else { continue };
             let Ok(ft) = e.file_type() else { continue };
             let p = if rel.is_empty() { name.clone() } else { format!("{rel}/{name}") };
-            if ft.is_dir() { if depth < 4 && !name.starts_with('.') && name != "node_modules" && !name.ends_with("-backups") { walk(&e.path(), &p, depth + 1, out) } }
+            if ft.is_dir() { if depth < 4 && !skip_dir(&name) { walk(&e.path(), &p, depth + 1, out) } }
             else if name.ends_with(".kicad_pro") { out.push(p) } // find -type f/other: a link to a file is not -type d, so it prints too
         }
     }
@@ -50,7 +54,7 @@ pub fn altium_found(root: &Path) -> Vec<String> {
             let Some(name) = e.file_name().to_str().map(str::to_string) else { continue };
             let Ok(ft) = e.file_type() else { continue };
             let p = if rel.is_empty() { name.clone() } else { format!("{rel}/{name}") };
-            if ft.is_dir() { if depth < 4 && !name.starts_with('.') && name != "node_modules" && !name.starts_with("__") && !copies(&name.to_lowercase()) { walk(&e.path(), &p, depth + 1, out) } }
+            if ft.is_dir() { if depth < 4 && !skip_dir(&name) && !name.starts_with("__") && !copies(&name.to_lowercase()) { walk(&e.path(), &p, depth + 1, out) } }
             else if name.to_lowercase().ends_with(".prjpcb") { out.push(p) }
         }
     }
@@ -75,22 +79,51 @@ fn altium(root: &str, pro: &str, pcb: &str, sch: &str) -> Files {
 /// Files.is_altium: the project is an Altium one (its files are read by altium/, edited through Altium)
 pub fn is_altium(f: &Files) -> bool { f.pro.to_lowercase().ends_with(".prjpcb") }
 
+struct CachedFiles { at: std::time::Instant, top_names: Vec<String>, cfg_stamp: u128, pro_dir: String, pro_dir_stamp: u128, files: Files }
+static READ_CACHE: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<String, CachedFiles>>> = std::sync::LazyLock::new(Default::default);
+const READ_TTL: std::time::Duration = std::time::Duration::from_secs(5);
+
 pub fn read(root: &str) -> Files {
-    let cfg: serde_json::Value = std::fs::read_to_string(format!("{root}/.backplane.json")).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or(serde_json::Value::Null);
+    let root_p = Path::new(root);
+    let top_names = names(root_p);
+    let cfg_path = format!("{root}/.backplane.json");
+    let cfg_stamp = crate::plat::fs::change_stamp(Path::new(&cfg_path));
+    {
+        let g = READ_CACHE.lock().unwrap();
+        if let Some(c) = g.get(root) {
+            if c.at.elapsed() < READ_TTL
+                && c.cfg_stamp == cfg_stamp
+                && c.top_names == top_names
+                && (c.pro_dir.is_empty() || crate::plat::fs::change_stamp(Path::new(&c.pro_dir)) == c.pro_dir_stamp)
+            {
+                return c.files.clone();
+            }
+        }
+    }
+    let files = read_uncached(root, &top_names, &cfg_path);
+    let pro_dir = Path::new(&files.pro).parent().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
+    let pro_dir_stamp = if pro_dir.is_empty() { 0 } else { crate::plat::fs::change_stamp(Path::new(&pro_dir)) };
+    let mut g = READ_CACHE.lock().unwrap();
+    if g.len() > 256 { g.retain(|_, v| v.at.elapsed() < READ_TTL); }
+    g.insert(root.to_string(), CachedFiles { at: std::time::Instant::now(), top_names, cfg_stamp, pro_dir, pro_dir_stamp, files: files.clone() });
+    files
+}
+
+fn read_uncached(root: &str, top_names: &[String], cfg_path: &str) -> Files {
+    let cfg: serde_json::Value = std::fs::read_to_string(cfg_path).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or(serde_json::Value::Null);
     let g = |k: &str| cfg.get(k).and_then(|v| v.as_str()).unwrap_or("").to_string();
     let all = found(Path::new(root));
-    let top = pick(&names(Path::new(root)), ".kicad_pro");
+    let top = pick(top_names, ".kicad_pro");
     let named_pro = g("project");
     // an Altium project: named, or the folder has no KiCad project (KiCad's wins when both are there)
     if named_pro.to_lowercase().ends_with(".prjpcb") { return altium(root, &named_pro, &g("pcb"), &g("schematic")) }
     if named_pro.is_empty() && top.is_empty() && all.is_empty() {
-        let ns = names(Path::new(root));
-        let atop = ns.iter().find(|n| n.to_lowercase().ends_with(".prjpcb")).cloned();
+        let atop = top_names.iter().find(|n| n.to_lowercase().ends_with(".prjpcb")).cloned();
         if let Some(a) = atop.or_else(|| altium_found(Path::new(root)).into_iter().next()) { return altium(root, &a, &g("pcb"), &g("schematic")) }
     }
     let pro = if !named_pro.is_empty() { named_pro } else if !top.is_empty() { top } else { all.first().cloned().unwrap_or_default() };
     let folder = if dir_of(&pro).is_empty() { root.to_string() } else { abs(root, dir_of(&pro)) };
-    let ns = names(Path::new(&folder));
+    let ns = if dir_of(&pro).is_empty() { top_names.to_vec() } else { names(Path::new(&folder)) };
     let stem = last_of(&pro).strip_suffix(".kicad_pro").unwrap_or(last_of(&pro)).to_string();
     let (pcb, sch) = (g("pcb"), g("schematic"));
     Files { pro: abs(root, &pro),
@@ -132,5 +165,15 @@ mod tests {
         let e = tmp("d"); let f = read(e.to_str().unwrap()); assert_eq!((f.pro.as_str(), f.pcb.as_str()), ("", ""));
         assert_eq!(abs(r"C:\bp\proj", "sub/a.kicad_pcb"), r"C:\bp\proj\sub\a.kicad_pcb");
         assert_eq!(abs(r"C:\bp\proj\", "ecc83-pp.kicad_pro"), r"C:\bp\proj\ecc83-pp.kicad_pro");
+    }
+    #[test] fn build_and_vendor_dirs_are_skipped_and_root_changes_invalidate_cache() {
+        let r = tmp("skip");
+        for f in ["target/debug/a.kicad_pro", "dist/b.kicad_pro", "vendor/c.kicad_pro", "__pycache__/d.kicad_pro", "hw/real.kicad_pro"] { touch(r.join(f)) }
+        let root = r.to_str().unwrap();
+        let f1 = read(root);
+        assert_eq!(f1.all, vec!["hw/real.kicad_pro".to_string()]);
+        touch(r.join("top.kicad_pro"));
+        let f2 = read(root);
+        assert!(f2.pro.ends_with("top.kicad_pro"), "adding a root project file invalidates the cache immediately");
     }
 }

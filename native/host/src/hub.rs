@@ -19,8 +19,9 @@ pub enum Rebuilt { Ran(bool), Merged }
 static FAR_READS: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<(u64, String), (String, String, Value)>>> = std::sync::LazyLock::new(Default::default);
 pub struct Hub {
     pub cfg: Cfg, pub auth: Auth, pub epoch: String, pub presenter: Arc<dyn Presenter>,
-    pub store: Store, pub model: RwLock<Model>, gen: AtomicU64, pub changed: broadcast::Sender<u64>, pub frames: broadcast::Sender<Value>, pub native_key: String,
+    pub store: Store, pub model: RwLock<Model>, gen: AtomicU64, pub changed: broadcast::Sender<u64>, log_changed: broadcast::Sender<u64>, pub frames: broadcast::Sender<Value>, pub native_key: String,
     commits: tokio::sync::mpsc::UnboundedSender<Commit>,
+    settings_cache: std::sync::RwLock<std::collections::HashMap<String, Option<String>>>,
     rpc: std::sync::RwLock<Vec<(&'static str, Arc<dyn RpcHandler>)>>, http: std::sync::RwLock<Vec<(&'static str, Arc<dyn HttpHandler>)>>,
     observers: std::sync::RwLock<Vec<Arc<dyn Observer>>>, transforms: std::sync::RwLock<Vec<Arc<dyn Transform>>>, far: std::sync::OnceLock<Arc<dyn FarView>>, far_router: std::sync::OnceLock<Arc<dyn crate::api::FarRouter>>, far_mcp: std::sync::OnceLock<Arc<dyn crate::api::FarMcp>>, mirror_feed: std::sync::OnceLock<Arc<dyn crate::api::MirrorFeed>>, mirror_gate: tokio::sync::Mutex<()>, mirrors: crate::mirror::Mirrors, rebuild_run: tokio::sync::Mutex<()>, rebuild_again: std::sync::atomic::AtomicBool, pairing: std::sync::OnceLock<Arc<dyn Pairing>>, auth_route: std::sync::OnceLock<Arc<dyn AuthRoute>>,
     live: std::sync::Mutex<std::collections::HashMap<String, String>>,
@@ -127,10 +128,11 @@ impl Hub {
         let epoch = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_secs().to_string();
         let (ctx, crx) = tokio::sync::mpsc::unbounded_channel::<Commit>();
         let (tx, _) = broadcast::channel(64);
+        let (ltx, _) = broadcast::channel(64);
         let (ftx, _) = broadcast::channel(1024);
         let model = Model::open(&store)?;
         crate::startup::mark("model built");
-        let hub = Arc::new(Hub { cfg, auth, epoch, presenter, store: store.clone(), commits: ctx, model: RwLock::new(model), gen: AtomicU64::new(1), changed: tx, frames: ftx, native_key: { let mut b = [0u8; 16]; let _ = crate::plat::fs::random(&mut b); hex::encode(b) },
+        let hub = Arc::new(Hub { cfg, auth, epoch, presenter, store: store.clone(), commits: ctx, model: RwLock::new(model), gen: AtomicU64::new(1), changed: tx, log_changed: ltx, frames: ftx, native_key: { let mut b = [0u8; 16]; let _ = crate::plat::fs::random(&mut b); hex::encode(b) }, settings_cache: Default::default(),
             rpc: Default::default(), mirrors: Default::default(), http: Default::default(), observers: Default::default(), transforms: Default::default(), far: Default::default(), far_router: Default::default(), far_mcp: Default::default(), mirror_feed: Default::default(), mirror_gate: Default::default(), rebuild_run: Default::default(), rebuild_again: Default::default(), pairing: Default::default(), auth_route: Default::default(), outbox_max: std::sync::atomic::AtomicUsize::new(OUTBOX_MAX), signal_seq: AtomicU64::new(store.len() as u64), id_alloc: AtomicU64::new(0), view_bump: AtomicU64::new(0), need_resync: Default::default(), extra_info: Default::default(), live: Default::default(), incoming: Default::default(), window_bin: Default::default(), accounts: Default::default(), voice_service: Default::default(), me: Default::default(), outboxes: Default::default() });
         let _ = hub.me.set(Arc::downgrade(&hub));
         // housekeeping that cannot be written (a full disk) must not stop a hub that can still serve what it has
@@ -175,6 +177,7 @@ impl Hub {
         let mut m = self.model.try_write().map_err(|_| anyhow::anyhow!("model busy at start"))?;
         for (i, l) in lines.iter().enumerate() { m.apply_line((first + i + 1) as u32, l); }
         m.settle(&self.store);
+        self.cache_settings(&evs);
         Ok(())
     }
 
@@ -314,13 +317,14 @@ impl Hub {
         match wrote {
             Ok(Ok(first_idx)) => {
                 { let mut m = hub.model.write().await; for (i, l) in lines.iter().enumerate() { m.apply_line((first_idx + i + 1) as u32, l); } m.settle(&hub.store); }
+                hub.settings_cache.write().unwrap().clear();
                 RAW_TIMES.store((t_sync << 32) | (t0.elapsed().as_millis() as u64 - t_sync).min(u32::MAX as u64), Relaxed);
                 // (parsed only for a presenter that keeps the log: the hub's own takes none, and a client's write waits while this runs)
                 if hub.need_resync.swap(false, Relaxed) { if let Err(e) = hub.fold_log().await { eprintln!("presenter resync failed: {e:#}"); hub.need_resync.store(true, Relaxed); } }
                 else if hub.presenter.wants_log() { let all: Vec<Value> = lines.iter().filter_map(|l| serde_json::from_str::<Value>(&crate::store::clean(l)).ok()).collect(); for ch in all.chunks(200) { let _ = hub.presenter.fold(&json!({"t":"changes","items":ch,"now":now_ms()})).await; } }
                 { let all: Vec<Value> = lines.iter().map(|l| serde_json::from_str::<Value>(&crate::store::clean(l)).unwrap_or(Value::Null)).collect();
                   let obs: Vec<Arc<dyn Observer>> = hub.observers.read().unwrap().clone(); for o in obs { let first = (first_idx + 1) as u32; let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| o.imported(&hub, &all, first))); } }
-                let n = hub.store.len() as u64; hub.signal_seq.store(n, Relaxed); let _ = hub.changed.send(n);
+                let n = hub.store.len() as u64; hub.signal_seq.store(n, Relaxed); let _ = hub.log_changed.send(n); let _ = hub.changed.send(n);
                 let _ = done.send(Ok((first_idx + lines.len()) as u64));
             }
             Ok(Err(e)) => { let _ = done.send(Err(anyhow::anyhow!("{e:#}"))); }
@@ -360,11 +364,12 @@ impl Hub {
                 Ok(Ok(first_idx)) => {
                     { let mut m = hub.model.write().await; for (i, l) in lines.iter().enumerate() { m.apply_line((first_idx + i + 1) as u32, l); } m.settle(&hub.store); }
                     let all: Vec<Value> = batch.iter().flat_map(|c| c.events.iter().cloned()).collect();
+                    hub.cache_settings(&all);
                     { let obs: Vec<Arc<dyn Observer>> = hub.observers.read().unwrap().clone(); for o in obs { let first = (first_idx + 1) as u32; let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| o.committed(&hub, &all, first))); } }
                     // after a presenter restart the whole log (this batch included) is folded instead of the batch
                     if hub.need_resync.swap(false, Relaxed) { if let Err(e) = hub.fold_log().await { eprintln!("presenter resync failed: {e:#}"); hub.need_resync.store(true, Relaxed); } }
                     else { let _ = hub.presenter.fold(&json!({"t":"changes","items":all,"now":now_ms()})).await; }
-                    let n = hub.store.len() as u64; if all.iter().any(signal_affects) { hub.signal_seq.store(n, Relaxed); } let _ = hub.changed.send(n);
+                    let n = hub.store.len() as u64; if all.iter().any(signal_affects) { hub.signal_seq.store(n, Relaxed); } let _ = hub.log_changed.send(n); let _ = hub.changed.send(n);
                     let mut upto = first_idx;
                     for c in batch { upto += c.events.len(); let _ = c.done.send(Ok(upto as u64)); }
                 }
@@ -485,14 +490,35 @@ impl Hub {
     pub fn close_clients(&self, ids: &[u64]) { let o = self.outboxes.lock().unwrap(); for id in ids { if let Some(t) = o.get(id) { let _ = t.tx.send((Out::Close, 0)); } } }
     /// Read access to the model: threads, projects, entry indexes, pages.
     pub async fn model(&self) -> tokio::sync::RwLockReadGuard<'_, Model> { self.model.read().await }
-    /// A setting's current value (None when it has none or was removed); read from the log line the model points at.
-    pub async fn setting(&self, key: &str) -> Option<String> {
-        let seq = self.model.read().await.setting_seq(key)?;
-        let v: Value = serde_json::from_str(&self.store.get(seq as usize - 1).ok()?).ok()?;
-        v["value"].as_str().map(str::to_string)
+    fn cache_settings(&self, events: &[Value]) {
+        let mut cache = self.settings_cache.write().unwrap();
+        for e in events {
+            if e["$"].as_str() == Some("SettingSet") {
+                if let Some(k) = e["key"].as_str() {
+                    if cache.len() > 2048 && !cache.contains_key(k) { cache.clear(); }
+                    cache.insert(k.to_string(), e["value"].as_str().map(str::to_string));
+                }
+            }
+        }
     }
-    /// A receiver that hears the log's new length after every commit.
-    pub fn subscribe(&self) -> broadcast::Receiver<u64> { self.changed.subscribe() }
+    /// A setting's current value (None when it has none or was removed); cached in memory and kept fresh on every `SettingSet` commit.
+    pub async fn setting(&self, key: &str) -> Option<String> {
+        if let Some(v) = self.settings_cache.read().unwrap().get(key) {
+            return v.clone();
+        }
+        let val = {
+            let seq = self.model.read().await.setting_seq(key);
+            seq.and_then(|s| self.store.get(s as usize - 1).ok())
+                .and_then(|l| serde_json::from_str::<Value>(&l).ok())
+                .and_then(|v| v["value"].as_str().map(str::to_string))
+        };
+        let mut cache = self.settings_cache.write().unwrap();
+        if cache.len() > 2048 { cache.clear(); }
+        cache.insert(key.to_string(), val.clone());
+        val
+    }
+    /// A receiver that hears the log's new length after every durable commit (not live streaming deltas or view bumps).
+    pub fn subscribe(&self) -> broadcast::Receiver<u64> { self.log_changed.subscribe() }
     /// Streamed text of a running turn, not yet an event: shown to views as the thread's live reply.
     pub async fn live_delta(&self, thread: &str, text: &str) -> Result<()> {
         let masked = crate::settings::mask::mask_cow(text); let text: &str = &masked; // settings lane: Hub.tagged (a secret split across two chunks is a known limit, settings/mask.rs)
