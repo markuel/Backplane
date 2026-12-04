@@ -154,7 +154,7 @@ impl Plots {
         }
         self.st.lock().unwrap().waiting.remove(&client);
         let is_board = file.ends_with(".kicad_pcb"); // Pv.watch.go: only a board's model has a board beside it
-        if !solid_kind(kind) { self.prewarm(hub, &if is_board { file.clone() } else { project::read(root).pcb }) } // a 3D view converts its parts itself, at full speed
+        if !solid_kind(kind) { self.prewarm(hub, &if is_board { file.clone() } else { project::read(root).pcb }, true) } // a 3D view converts its parts itself, at full speed
         if solid_kind(kind) && solidread::is_step(&file) && !is_version(&file) { self.warm_mech(root, &file) }
         let mut views = vec![(kind, key(kind, root, path), file)];
         if solid_kind(kind) && is_board { views.push((0, key(0, root, path), board(0))) }
@@ -528,8 +528,9 @@ impl Plots {
         });
     }
     /// A project's board opened (any of its views) or changed: its part models converted in the background, once a revision, so its 3D
-    /// view finds them ready. Not for a saved version, nor when kicad-cli makes the 3D models (`viewer.board3d`).
-    fn prewarm(self: &Arc<Self>, hub: &Arc<Hub>, pcb: &str) {
+    /// view finds them ready. `warm_mesh` meshes the bare board too on initial open; repeated saves while only a 2D view is open skip
+    /// eager 3D board remeshing (avoiding multi-second Rayon boolean storms per edit) and coalesce rapid saves via a short debounce.
+    fn prewarm(self: &Arc<Self>, hub: &Arc<Hub>, pcb: &str, warm_mesh: bool) {
         if !(pcb.ends_with(".kicad_pcb") || is_altium_board(pcb)) || is_version(pcb) { return }
         let rev = stamp(pcb).rev;
         if rev.is_empty() { return }
@@ -540,21 +541,56 @@ impl Plots {
           if st.subs.values().flatten().any(|s| solid_kind(s.key.split('|').next().and_then(|k| k.parse().ok()).unwrap_or(0)) && st.srcs.get(&s.key).map_or(false, |x| x.file == pcb)) { return }
           if st.prewarmed.len() > 64 { st.prewarmed.clear() }
           st.prewarmed.insert(pcb.to_string(), rev);
-          st.warming.insert(pcb.to_string(), stop.clone()); }
+          if let Some(prev) = st.warming.insert(pcb.to_string(), stop.clone()) {
+              prev.store(true, std::sync::atomic::Ordering::Relaxed);
+          } }
         let (me, hub, pcb, home) = (self.clone(), hub.clone(), pcb.to_string(), self.home.clone());
         tokio::spawn(async move {
-            if !is_altium_board(&pcb) && !Self::board3d_native(&hub).await { me.st.lock().unwrap().warming.remove(&pcb); return }
+            if !warm_mesh {
+                tokio::time::sleep(Duration::from_millis(500)).await;
+                if stop.load(std::sync::atomic::Ordering::Relaxed) { return }
+            }
+            if !is_altium_board(&pcb) && !Self::board3d_native(&hub).await {
+                let mut st = me.st.lock().unwrap();
+                if st.warming.get(&pcb).map_or(false, |w| Arc::ptr_eq(w, &stop)) { st.warming.remove(&pcb); }
+                return
+            }
             let cli = super::ipc::runtime(&hub).await.cli;
+            if stop.load(std::sync::atomic::Ordering::Relaxed) { return }
             let _ = tokio::task::spawn_blocking(move || {
-                let bytes = std::fs::read(&pcb).unwrap_or_default();
-                // the board's own model too, kept by content, so its first 3D view reads it back instead of meshing it (Thunderscope: 1.5 s)
-                let rev = stamp(&pcb).rev;
                 let stopped = || stop.load(std::sync::atomic::Ordering::Relaxed);
-                let _ = std::panic::catch_unwind(|| if stopped() {} else if let Ok(made) = pcb3d::stream::board_model_kept(&bytes, &std::path::Path::new(&stepglb::cache_dir()).join("boards"), !stepglb::have(&pcb3d::stream::glb_path(&pcb, &rev).to_string_lossy())) {
-                    if !made.layers.is_empty() { let name = std::path::Path::new(&pcb).file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default(); pcb3d::stream::keep_glb(&made.layers, &name, &pcb, &rev) }
-                });
-                #[cfg(all(target_os = "linux", target_env = "gnu"))] unsafe { libc::malloc_trim(0); } // the meshing's memory goes back
-                let r = std::panic::catch_unwind(|| pcb3d::stream::prewarm(&bytes, &pcb, &cli, &stepglb::machine(&home), &pcb3d::models::Cache::standard(), &stop));
+                if stopped() { return }
+                let bytes = std::fs::read(&pcb).unwrap_or_default();
+                if stopped() || bytes.is_empty() { return }
+                let rev = stamp(&pcb).rev;
+                let mut parsed_board = None;
+                if warm_mesh {
+                    // the board's own model too, kept by content, so its first 3D view reads it back instead of meshing it (Thunderscope: 1.5 s)
+                    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        if stopped() { return }
+                        if let Ok(made) = pcb3d::stream::board_model_kept(&bytes, &std::path::Path::new(&stepglb::cache_dir()).join("boards"), !stepglb::have(&pcb3d::stream::glb_path(&pcb, &rev).to_string_lossy())) {
+                            if !made.layers.is_empty() {
+                                let name = std::path::Path::new(&pcb).file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+                                pcb3d::stream::keep_glb(&made.layers, &name, &pcb, &rev);
+                            }
+                            parsed_board = Some(made.board);
+                        }
+                    }));
+                    #[cfg(all(target_os = "linux", target_env = "gnu"))] unsafe { libc::malloc_trim(0); } // the meshing's memory goes back
+                }
+                let r = if stopped() {
+                    Ok(Ok((0, 0, 0.0)))
+                } else {
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        let tools = stepglb::machine(&home);
+                        let cache = pcb3d::models::Cache::standard();
+                        if let Some(ref b) = parsed_board {
+                            pcb3d::stream::prewarm_board(b, &bytes, &pcb, &cli, &tools, &cache, &stop, std::time::Instant::now())
+                        } else {
+                            pcb3d::stream::prewarm(&bytes, &pcb, &cli, &tools, &cache, &stop)
+                        }
+                    }))
+                };
                 { let mut st = me.st.lock().unwrap(); if st.warming.get(&pcb).map_or(false, |w| Arc::ptr_eq(w, &stop)) { st.warming.remove(&pcb); } }
                 match r { Ok(Ok((n, fresh, ms))) if fresh > 0 => eprintln!("pcb3d: prewarm {pcb}: {fresh} of {n} part models to convert, {ms:.0} ms{}", if stopped() { " (stopped: its 3D view converts them)" } else { "" }), Ok(Err(e)) => eprintln!("pcb3d: prewarm {pcb}: {e}"), _ => {} }
             }).await;
@@ -760,7 +796,7 @@ impl Plots {
             wait = next_wait(wait, !changed.is_empty());
             for k in changed {
                 let file = { let st = self.st.lock().unwrap(); st.srcs.get(&k).map(|s| s.file.clone()).unwrap_or_default() };
-                self.prewarm(&hub, &file); // a board that changed may use new models
+                self.prewarm(&hub, &file, false); // a board that changed may use new models (skip eager 3D board remesh when no 3D view is open)
                 self.read(&hub, &k)
             }
         }

@@ -224,7 +224,7 @@ pub fn offset_ring(r: &Ring, m: f64) -> Shapes {
 /// Boolean of two ring sets (non-zero fill): subj op clip.
 pub fn bool_op(subj: &[Ring], clip: &[Ring], rule: OverlayRule) -> Shapes {
     if subj.is_empty() { return vec![] }
-    FloatOverlay::<Pt>::with_subj_and_clip(&subj.to_vec(), &clip.to_vec()).overlay(rule, FillRule::NonZero)
+    FloatOverlay::<Pt>::with_subj_and_clip(subj, clip).overlay(rule, FillRule::NonZero)
 }
 pub fn union(rings: &[Ring]) -> Shapes { bool_op(rings, &[], OverlayRule::Subject) }
 pub fn difference(subj: &[Ring], clip: &[Ring]) -> Shapes { if clip.is_empty() { union(subj) } else { bool_op(subj, clip, OverlayRule::Difference) } }
@@ -236,7 +236,7 @@ pub fn flat(s: &Shapes) -> Vec<Ring> { s.iter().flat_map(|sh| sh.iter().cloned()
 /// Even-odd union of nested loops (outline loops, cutouts).
 pub fn even_odd(loops: &[Ring]) -> Shapes {
     if loops.is_empty() { return vec![] }
-    FloatOverlay::<Pt>::with_subj(&loops.to_vec()).overlay(OverlayRule::Subject, FillRule::EvenOdd)
+    FloatOverlay::<Pt>::with_subj(loops).overlay(OverlayRule::Subject, FillRule::EvenOdd)
 }
 
 /// Area of a shape set, mm2.
@@ -303,30 +303,57 @@ pub fn join_outline(shapes: &[Shape]) -> (Vec<Ring>, bool) {
     }
     const E: f64 = 1e-3;
     let near = |a: Pt, b: Pt| (a[0] - b[0]).abs() <= E && (a[1] - b[1]).abs() <= E;
+    let cell = |p: Pt| ((p[0] / E).floor() as i64, (p[1] / E).floor() as i64);
+    let mut alive = vec![true; open.len()];
+    let mut grid: std::collections::HashMap<(i64, i64), Vec<(usize, bool)>> = std::collections::HashMap::with_capacity(open.len() * 2);
+    for (i, r) in open.iter().enumerate() {
+        grid.entry(cell(r[0])).or_default().push((i, false));
+        grid.entry(cell(*r.last().unwrap())).or_default().push((i, true));
+    }
+    let find_near = |target: Pt, want_start_first: bool, alive: &[bool], open: &[Ring], grid: &std::collections::HashMap<(i64, i64), Vec<(usize, bool)>>| -> Option<(usize, bool)> {
+        let (cx, cy) = cell(target);
+        let mut hit: Option<(usize, bool)> = None;
+        for dx in -1..=1 {
+            for dy in -1..=1 {
+                let Some(bucket) = grid.get(&(cx + dx, cy + dy)) else { continue };
+                for &(i, is_end) in bucket {
+                    if !alive[i] { continue }
+                    let p = if is_end { *open[i].last().unwrap() } else { open[i][0] };
+                    if near(p, target) {
+                        let rev = if want_start_first { is_end } else { !is_end };
+                        if hit.map_or(true, |(bi, _)| i < bi) { hit = Some((i, rev)); }
+                    }
+                }
+            }
+        }
+        hit
+    };
     let mut leftover = false;
-    while let Some(mut cur) = open.pop() {
+    for start_idx in (0..open.len()).rev() {
+        if !alive[start_idx] { continue }
+        alive[start_idx] = false;
+        let mut cur = std::mem::take(&mut open[start_idx]);
         loop {
             if cur.len() > 2 && near(cur[0], *cur.last().unwrap()) { cur.pop(); loops.push(cur); break }
             let end = *cur.last().unwrap();
-            let mut found = None;
-            for (i, o) in open.iter().enumerate() {
-                if near(o[0], end) { found = Some((i, false)); break }
-                if near(*o.last().unwrap(), end) { found = Some((i, true)); break }
-            }
-            match found {
-                Some((i, rev)) => { let mut o = open.swap_remove(i); if rev { o.reverse() } cur.pop(); cur.extend(o) }
-                None => {
-                    // try the other end
-                    let start = cur[0];
-                    let mut f2 = None;
-                    for (i, o) in open.iter().enumerate() {
-                        if near(*o.last().unwrap(), start) { f2 = Some((i, false)); break }
-                        if near(o[0], start) { f2 = Some((i, true)); break }
-                    }
-                    match f2 {
-                        Some((i, rev)) => { let mut o = open.swap_remove(i); if rev { o.reverse() } o.pop(); o.extend(cur); cur = o }
-                        None => { leftover = true; break }
-                    }
+            if let Some((i, rev)) = find_near(end, true, &alive, &open, &grid) {
+                alive[i] = false;
+                let mut o = std::mem::take(&mut open[i]);
+                if rev { o.reverse() }
+                cur.pop();
+                cur.extend(o);
+            } else {
+                let start = cur[0];
+                if let Some((i, rev)) = find_near(start, false, &alive, &open, &grid) {
+                    alive[i] = false;
+                    let mut o = std::mem::take(&mut open[i]);
+                    if rev { o.reverse() }
+                    o.pop();
+                    o.extend(cur);
+                    cur = o;
+                } else {
+                    leftover = true;
+                    break
                 }
             }
         }
