@@ -25,13 +25,13 @@ type Waiters = std::sync::Mutex<HashMap<String, (String, oneshot::Sender<String>
 /// What the person did on a page, in order (one worker per page, so mouse down and up keep their order).
 struct Input { op: String, p: Value }
 pub type Wake = Arc<dyn Fn(&str, String) + Send + Sync>;
-pub struct Driver { hub: Arc<Hub>, pub(crate) br: Arc<Browser>, pub(crate) st: Mutex<DState>, pub(crate) waiters: Waiters, pub(crate) pause_ms: std::sync::atomic::AtomicU64, queues: std::sync::Mutex<HashMap<String, mpsc::Sender<Input>>>, wake: std::sync::Mutex<Option<Wake>> }
+pub struct Driver { hub: Arc<Hub>, pub(crate) br: Arc<Browser>, pub(crate) st: Mutex<DState>, pub(crate) waiters: Waiters, pub(crate) pause_ms: std::sync::atomic::AtomicU64, queues: std::sync::Mutex<HashMap<String, mpsc::Sender<Input>>>, viewports: std::sync::Mutex<HashMap<String, (u64, u64)>>, wake: std::sync::Mutex<Option<Wake>> }
 
 static DRIVERS: OnceLock<std::sync::Mutex<HashMap<PathBuf, Arc<Driver>>>> = OnceLock::new();
 pub fn get(hub: &Hub) -> Option<Arc<Driver>> { DRIVERS.get()?.lock().unwrap().get(&hub.cfg.home).cloned() }
 
 pub fn start(hub: &Arc<Hub>, br: Arc<Browser>) {
-    let d = Arc::new(Driver { hub: hub.clone(), br: br.clone(), st: Mutex::new(DState::default()), waiters: Default::default(), pause_ms: std::sync::atomic::AtomicU64::new(PAUSE_WAIT_MS), queues: Default::default(), wake: Default::default() });
+    let d = Arc::new(Driver { hub: hub.clone(), br: br.clone(), st: Mutex::new(DState::default()), waiters: Default::default(), pause_ms: std::sync::atomic::AtomicU64::new(PAUSE_WAIT_MS), queues: Default::default(), viewports: Default::default(), wake: Default::default() });
     DRIVERS.get_or_init(Default::default).lock().unwrap().insert(hub.cfg.home.clone(), d.clone());
     hub.register_rpc(Arc::new(Rpc(d.clone())));
     hub.register_http(Arc::new(BotsHttp));
@@ -126,10 +126,12 @@ impl Driver {
             // the native client's embedded Chromium: the helper attaches over CDP to its loopback endpoint and drives the tabs the person sees (docs/browser-cef.md)
             "attach" | "detach" | "open" => { // open: the Browser tab asks for the owner's page when it has none yet (an empty tab otherwise says "no browser frame yet" forever)
                 let ep = s(p, "endpoint"); if op == "attach" && !(ep.starts_with("http://127.0.0.1:") || ep.starts_with("http://localhost:")) { return Some(Err("attach needs a loopback endpoint".into())) }
+                if op == "detach" || op == "attach" { self.clear_viewport(bot); }
                 drop(g);
                 let (me, bot, id, p, op) = (self.clone(), bot.to_string(), id.clone(), p.clone(), op.to_string());
                 tokio::spawn(async move {
                     let line: Value = serde_json::from_str(&me.br.ask(&bot, &op, &p).await).unwrap_or(Value::Null);
+                    if op == "open" || op == "attach" { me.cache_viewport_from_reply(&bot, &line); }
                     me.hub.push(client, json!({"t":"reply","id":id,"ok":line.get("ok").and_then(Value::as_bool).unwrap_or(false),"error":s(&line, "error")}));
                 });
                 None
@@ -138,9 +140,13 @@ impl Driver {
             "viewport" => {
                 let (w, h) = (p.get("width").and_then(Value::as_u64).unwrap_or(0), p.get("height").and_then(Value::as_u64).unwrap_or(0));
                 if !(64..=4096).contains(&w) || !(64..=4096).contains(&h) { return Some(Err("viewport needs width and height in 64..4096".into())) }
+                self.set_viewport(bot, w, h);
                 drop(g);
                 let (me, bot) = (self.clone(), bot.to_string());
-                tokio::spawn(async move { let _ = me.br.ask(&bot, "resize", &json!({"width": w, "height": h})).await; });
+                tokio::spawn(async move {
+                    let line: Value = serde_json::from_str(&me.br.ask(&bot, "resize", &json!({"width": w, "height": h})).await).unwrap_or(Value::Null);
+                    me.cache_viewport_from_reply(&bot, &line);
+                });
                 Some(Ok(()))
             }
             "takeover" => { let nb = b.takeover(); if !self.set_teach(&mut g, nb).await { return Some(Err("too many pages are taken over".into())) } Some(Ok(())) }
@@ -179,10 +185,32 @@ impl Driver {
         let line = self.br.ask(bot, op, &args).await;
         if line.contains("\"ok\":false") { eprintln!("term: person input {op} on {bot} failed: {}", line.chars().take(300).collect::<String>()); }
     }
-    /// The page's size from a status reply (the viewport a click lands in).
+    fn set_viewport(&self, bot: &str, w: u64, h: u64) {
+        if w == 0 || h == 0 { return }
+        let mut vp = self.viewports.lock().unwrap();
+        if vp.len() >= MAX_PAGES && !vp.contains_key(bot) { vp.clear(); }
+        vp.insert(bot.to_string(), (w, h));
+    }
+    fn clear_viewport(&self, bot: &str) { self.viewports.lock().unwrap().remove(bot); }
+    fn cache_viewport_from_reply(&self, bot: &str, line: &Value) {
+        if let Some(r) = line.get("result") {
+            if let (Some(w), Some(h)) = (r.get("width").and_then(Value::as_u64), r.get("height").and_then(Value::as_u64)) {
+                self.set_viewport(bot, w, h);
+            }
+        }
+    }
+    /// The page's size, cached per bot (updated on open/resize/status) to avoid a blocking status round-trip on every click/mouse move.
     async fn viewport(&self, bot: &str) -> (u64, u64) {
-        let l: Value = serde_json::from_str(&self.br.ask(bot, "status", &json!({})).await).unwrap_or(Value::Null); let r = l.get("result").cloned().unwrap_or(Value::Null);
-        (r.get("width").and_then(Value::as_u64).unwrap_or(1280), r.get("height").and_then(Value::as_u64).unwrap_or(800))
+        if let Some(&dims) = self.viewports.lock().unwrap().get(bot) { return dims }
+        let l: Value = serde_json::from_str(&self.br.ask(bot, "status", &json!({})).await).unwrap_or(Value::Null);
+        let r = l.get("result").cloned().unwrap_or(Value::Null);
+        let w = r.get("width").and_then(Value::as_u64);
+        let h = r.get("height").and_then(Value::as_u64);
+        if let (Some(w), Some(h)) = (w, h) {
+            self.set_viewport(bot, w, h);
+            return (w, h);
+        }
+        (w.unwrap_or(1280), h.unwrap_or(800))
     }
 
     // ---- bots.teach ----

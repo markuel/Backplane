@@ -20,18 +20,20 @@ pub struct Sum { pub part: String, pub was: usize, pub now: usize }
 pub struct Fnd { pub id: &'static str, pub sev: &'static str, pub reference: String, pub msg: String }
 
 // Natural order
-/// Bom.rk: "R12a" is ("R", "12", "a"): the digits kept without leading zeros, so numbers of any size compare exactly
-fn rk(s: &str) -> (String, String, String) {
-    let (mut pre, mut num, mut post, mut ph) = (String::new(), String::new(), String::new(), 0);
-    for c in s.chars() {
-        let d = c.is_ascii_digit();
-        match ph { 0 if !d => pre.push(c), 0 | 1 if d => { num.push(c); ph = 1 } _ => { post.push(c); ph = 2 } }
-    }
-    (pre, num.trim_start_matches('0').to_string(), post)
+/// Bom.rk: "R12a" is ("R", "12", "a"): zero-allocation slicing with leading zeros trimmed, so numbers of any size compare exactly
+fn rk(s: &str) -> (&str, &str, &str) {
+    let b = s.as_bytes();
+    let mut i = 0;
+    while i < b.len() && !b[i].is_ascii_digit() { i += 1; }
+    let pre = &s[..i];
+    let num_start = i;
+    while i < b.len() && b[i].is_ascii_digit() { i += 1; }
+    let num = s[num_start..i].trim_start_matches('0');
+    (pre, num, &s[i..])
 }
 fn nat(a: &str, b: &str) -> Ordering { a.len().cmp(&b.len()).then_with(|| a.cmp(b)) }
 /// Bom.cmp.ref
-pub fn cmp_ref(a: &str, b: &str) -> Ordering { let (x, y) = (rk(a), rk(b)); x.0.cmp(&y.0).then_with(|| nat(&x.1, &y.1)).then_with(|| x.2.cmp(&y.2)) }
+pub fn cmp_ref(a: &str, b: &str) -> Ordering { let (x, y) = (rk(a), rk(b)); x.0.cmp(y.0).then_with(|| nat(x.1, y.1)).then_with(|| x.2.cmp(y.2)) }
 /// Bom.before
 pub fn before(a: &str, b: &str) -> bool { cmp_ref(a, b) == Ordering::Less }
 fn cmp_part(a: &Part, b: &Part) -> Ordering { cmp_ref(&a.reference, &b.reference).then(a.unit.cmp(&b.unit)).then_with(|| a.sheet.cmp(&b.sheet)).then_with(|| a.lib.cmp(&b.lib)) }

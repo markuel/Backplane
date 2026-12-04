@@ -255,8 +255,8 @@ pub fn build(src: &str, out: &str, done: &str, guard_s: u32) -> String {
     let p = split(&track_undo(&guard_loops(src)));
     ascii_pas(&format!(r#"// Backplane run (altium/live.rs): the agent's script wrapped; Emit(S) writes a line of output.
 var
-    BpLines : TStringList;
     BpOutPath, BpDonePath, BpExpPath, BpFailMsg : String;
+    BpOutReady : Boolean;
     BpExps : TStringList;
     BpUntil : Double;
     BpTripped, BpFailed : Boolean;
@@ -266,22 +266,41 @@ var
 
 // the run's files are ASCII: a backslash doubled, every other character past ASCII as \uXXXX (the hub turns them back)
 function BpEsc(S : String) : String;
-var I, C : Integer;
+var I, N, RunStart, C : Integer;
 begin
     Result := '';
-    for I := 1 to Length(S) do
+    N := Length(S);
+    RunStart := 1;
+    for I := 1 to N do
     begin
         C := Ord(S[I]);
-        if C = 92 then Result := Result + '\\'
-        else if (C > 126) or ((C < 32) and (C <> 9)) then Result := Result + '\u' + IntToHex(C, 4)
-        else Result := Result + S[I];
+        if (C = 92) or (C > 126) or ((C < 32) and (C <> 9)) then
+        begin
+            if I > RunStart then Result := Result + Copy(S, RunStart, I - RunStart);
+            if C = 92 then Result := Result + '\\'
+            else Result := Result + '\u' + IntToHex(C, 4);
+            RunStart := I + 1;
+        end;
     end;
+    if RunStart = 1 then Result := S
+    else if RunStart <= N then Result := Result + Copy(S, RunStart, N - RunStart + 1);
 end;
 
 procedure Emit(S : String);
+var
+    F : TextFile;
 begin
-    BpLines.Add(BpEsc(S));
-    BpLines.SaveToFile(BpOutPath);
+    AssignFile(F, BpOutPath);
+    if BpOutReady then Append(F) else
+    begin
+        Rewrite(F);
+        BpOutReady := True;
+    end;
+    try
+        WriteLn(F, BpEsc(S));
+    finally
+        CloseFile(F);
+    end;
 end;
 
 // the run ends not ok with this message (the lines emitted are kept): a partial result, a check that failed
@@ -384,7 +403,7 @@ begin
     Done.SaveToFile({runp});
     Done.Clear;
     BpExps := TStringList.Create;
-    BpLines := TStringList.Create;
+    BpOutReady := False;
     BpSchDocs := TList.Create;
     BpPcbOpen := False;
     BpTripped := False;
@@ -408,10 +427,8 @@ begin
         for I := BpSchDocs.Count - 1 downto 0 do
             SchServer.ProcessControl.PostProcess(BpSchDocs.Items(I), '');
         if BpPcbOpen then PCBServer.PostProcess;
-        BpLines.SaveToFile(BpOutPath);
         Done.SaveToFile(BpDonePath);
         Done.Free;
-        BpLines.Free;
         BpSchDocs.Free;
         BpExps.Free;
     end;
@@ -890,21 +907,40 @@ mod win {
         }
     }
 
-    /// Altium's translations of its forms, read once from the install the hub drives (`fdb_captions`)
-    static TR: OnceLock<Mutex<(String, HashMap<String, Vec<String>>)>> = OnceLock::new();
-    pub fn translations(exe: &str, words: &str) -> Vec<String> {
-        let m = TR.get_or_init(|| Mutex::new((String::new(), HashMap::new())));
-        let mut g = m.lock().unwrap_or_else(|e| e.into_inner());
-        if g.0 != exe {
-            let mut map = HashMap::new();
-            if let Some(dir) = std::path::Path::new(exe).parent().map(|p| p.join("System").join("Resources")) {
-                for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
-                    if let Ok(b) = std::fs::read(e.path().join("forms.fdb")) { super::fdb_captions(&b, &mut map) }
-                }
+    /// Altium's translations of its forms, cached per install (`fdb_captions`)
+    static TR: OnceLock<Mutex<HashMap<String, std::sync::Arc<HashMap<String, Vec<String>>>>>> = OnceLock::new();
+    fn load_translations(exe: &str) -> std::sync::Arc<HashMap<String, Vec<String>>> {
+        let mut map = HashMap::new();
+        if let Some(dir) = std::path::Path::new(exe).parent().map(|p| p.join("System").join("Resources")) {
+            for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+                if let Ok(b) = std::fs::read(e.path().join("forms.fdb")) { super::fdb_captions(&b, &mut map) }
             }
-            *g = (exe.to_string(), map);
         }
-        g.1.get(&super::norm(words.trim().trim_end_matches('*'))).cloned().unwrap_or_default()
+        std::sync::Arc::new(map)
+    }
+    async fn ensure_translations(exe: &str) {
+        let m = TR.get_or_init(Default::default);
+        if m.lock().unwrap_or_else(|e| e.into_inner()).contains_key(exe) { return }
+        let exe_s = exe.to_string();
+        if let Ok(map) = tokio::task::spawn_blocking(move || load_translations(&exe_s)).await {
+            m.lock().unwrap_or_else(|e| e.into_inner()).insert(exe.to_string(), map);
+        }
+    }
+    pub fn translations(exe: &str, words: &str) -> Vec<String> {
+        let m = TR.get_or_init(Default::default);
+        let map = {
+            let g = m.lock().unwrap_or_else(|e| e.into_inner());
+            g.get(exe).cloned()
+        };
+        let map = match map {
+            Some(existing) => existing,
+            None => {
+                let loaded = load_translations(exe);
+                m.lock().unwrap_or_else(|e| e.into_inner()).insert(exe.to_string(), loaded.clone());
+                loaded
+            }
+        };
+        map.get(&super::norm(words.trim().trim_end_matches('*'))).cloned().unwrap_or_default()
     }
 
     /// While an expected window is worked, a box it raises with a single button (Altium's "Information: Component not found in
@@ -1160,6 +1196,9 @@ mod win {
             }
             // an expected window: Altium's, new since the run began, owned (a dialog of Altium's, not a top-level window of its own),
             // its title the one the script named
+            if !pending.is_empty() && !new.is_empty() {
+                ensure_translations(&exe).await;
+            }
             let hit = pending.iter().enumerate().find_map(|(i, e)| {
                 let tr = translations(&exe, &e.title);
                 new.iter().find(|t| t.pid == pid && t.owner != 0 && !handled.contains(&t.h) && super::title_matches(&e.title, &t.title, &tr)).map(|t| (i, t.h))

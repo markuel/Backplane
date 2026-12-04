@@ -8,7 +8,7 @@
 //! made from: an op's name and words are there, its work in [`Sim::op`].
 use super::{kedit::{self, Call}, ksim_parts as kp, ksim_wave::{self as kw, Sig}};
 use serde_json::{json, Map, Value};
-use std::path::{Path, PathBuf};
+use std::{collections::HashMap, path::{Path, PathBuf}, sync::Arc};
 
 /// The runtime's capability for the simulation commands, and the first Backplane KiCad that has it.
 pub const CAP: &str = "sim-run";
@@ -131,29 +131,75 @@ fn axis(resp: &Value) -> Option<&Value> {
     let vs = resp["vectors"].as_array()?;
     vs.iter().find(|v| matches!(s(v, "kind"), "VK_TIME" | "VK_FREQUENCY" | "VK_SWEEP") && v["real"].as_array().is_some_and(|r| !r.is_empty())).or_else(|| vs.iter().find(|v| v["real"].as_array().is_some_and(|r| !r.is_empty())))
 }
-fn floats(v: &Value) -> Vec<f64> { v.as_array().into_iter().flatten().map(|x| match x { Value::String(t) => t.parse().unwrap_or(f64::NAN), o => o.as_f64().unwrap_or(f64::NAN) }).collect() }
+fn floats(v: &Value) -> Vec<f64> {
+    let Some(a) = v.as_array() else { return vec![] };
+    let mut out = Vec::with_capacity(a.len());
+    for x in a {
+        out.push(match x { Value::String(t) => t.parse().unwrap_or(f64::NAN), o => o.as_f64().unwrap_or(f64::NAN) });
+    }
+    out
+}
 fn names_of(resp: &Value) -> String {
     let mut n: Vec<&str> = resp["vectors"].as_array().into_iter().flatten().chain(resp["values"].as_array().into_iter().flatten()).map(|v| if s(v, "signal").is_empty() { s(v, "name") } else { s(v, "signal") }).filter(|x| !x.is_empty()).collect();
     n.dedup(); let more = n.len().saturating_sub(16); format!("{}{}", n.iter().take(16).copied().collect::<Vec<_>>().join(", "), if more > 0 { format!(" and {more} more") } else { String::new() })
 }
+/// Memoizes the shared sweep axis (`Arc<[f64]>`) and parsed `Sig` per signal expression within a run.
+struct SigCache<'a> {
+    resp: &'a Value,
+    axis: Option<Result<(Arc<[f64]>, bool), String>>,
+    sigs: HashMap<String, Arc<Sig>>,
+}
+impl<'a> SigCache<'a> {
+    fn new(resp: &'a Value) -> Self { Self { resp, axis: None, sigs: HashMap::new() } }
+    fn axis(&mut self) -> Result<(Arc<[f64]>, bool), String> {
+        if let Some(ref cached) = self.axis { return cached.clone() }
+        let res = match axis(self.resp) {
+            Some(ax) => Ok((Arc::<[f64]>::from(floats(&ax["real"])), s(ax, "kind") == "VK_FREQUENCY")),
+            None => Err("the run answered no sweep axis".to_string()),
+        };
+        self.axis = Some(res.clone());
+        res
+    }
+    fn get(&mut self, expr: &str) -> Result<Arc<Sig>, String> {
+        let k = key(expr);
+        if let Some(hit) = self.sigs.get(&k) { return Ok(hit.clone()) }
+        let sig = if let Some((l, op, r)) = split_expr(expr) {
+            let (a, b) = (self.get(l)?, self.get(r)?);
+            if a.len() != b.len() { return Err(format!("{l} and {r} differ in length")) }
+            let complex = a.im.is_some() || b.im.is_some();
+            let (ai, bi) = (a.im.as_deref(), b.im.as_deref());
+            let mut re = Vec::with_capacity(a.len());
+            let mut im = if complex { Vec::with_capacity(a.len()) } else { Vec::new() };
+            for i in 0..a.len() {
+                let (avi, bvi) = (ai.map_or(0.0, |v| v[i]), bi.map_or(0.0, |v| v[i]));
+                let (x, y) = if op == '-' { (a.y[i] - b.y[i], avi - bvi) }
+                    else { let d = b.y[i] * b.y[i] + bvi * bvi; ((a.y[i] * b.y[i] + avi * bvi) / d, (avi * b.y[i] - a.y[i] * bvi) / d) };
+                re.push(x);
+                if complex { im.push(y) }
+            }
+            Sig { x: a.x.clone(), y: re, im: complex.then_some(im), log: a.log }
+        } else if let Some(v) = self.resp["vectors"].as_array().into_iter().flatten().find(|v| same_signal(expr, v) && v["real"].as_array().is_some_and(|r| !r.is_empty())) {
+            let (ax, log) = self.axis()?;
+            let y = floats(&v["real"]);
+            if ax.len() != y.len() { return Err(format!("{expr} has {} points and the axis {}", y.len(), ax.len())) }
+            let im = (v["complex"] == true || v["imag"].as_array().is_some_and(|i| !i.is_empty())).then(|| { let mut i = floats(&v["imag"]); i.resize(y.len(), 0.0); i });
+            Sig { x: ax.to_vec(), y, im, log }
+        } else if let Some(v) = self.resp["values"].as_array().into_iter().flatten().find(|v| same_signal(expr, v)) {
+            Sig::real(vec![0.0], vec![v["value"].as_f64().unwrap_or(f64::NAN)])
+        } else {
+            return Err(format!("no `{expr}` in this run; it has {}", names_of(self.resp)))
+        };
+        let arc = Arc::new(sig);
+        self.sigs.insert(k, arc.clone());
+        Ok(arc)
+    }
+}
 /// One signal of a run over its axis: a vector, a single value (an operating point) as one point, or `A/B`, `A-B` of two.
 pub fn sig_of(resp: &Value, expr: &str) -> Result<Sig, String> {
-    if let Some((l, op, r)) = split_expr(expr) {
-        let (a, b) = (sig_of(resp, l)?, sig_of(resp, r)?);
-        if a.len() != b.len() { return Err(format!("{l} and {r} differ in length")) }
-        let (ai, bi) = (a.im.clone().unwrap_or_else(|| vec![0.0; a.len()]), b.im.clone().unwrap_or_else(|| vec![0.0; b.len()])); let complex = a.im.is_some() || b.im.is_some();
-        let (mut re, mut im) = (vec![], vec![]);
-        for i in 0..a.len() { let (x, y) = if op == '-' { (a.y[i] - b.y[i], ai[i] - bi[i]) } else { let d = b.y[i] * b.y[i] + bi[i] * bi[i]; ((a.y[i] * b.y[i] + ai[i] * bi[i]) / d, (ai[i] * b.y[i] - a.y[i] * bi[i]) / d) }; re.push(x); im.push(y) }
-        return Ok(Sig { x: a.x, y: re, im: complex.then_some(im), log: a.log })
-    }
-    if let Some(v) = resp["vectors"].as_array().into_iter().flatten().find(|v| same_signal(expr, v) && v["real"].as_array().is_some_and(|r| !r.is_empty())) {
-        let ax = axis(resp).ok_or("the run answered no sweep axis")?; let (x, y) = (floats(&ax["real"]), floats(&v["real"]));
-        if x.len() != y.len() { return Err(format!("{expr} has {} points and the axis {}", y.len(), x.len())) }
-        let im = (v["complex"] == true || v["imag"].as_array().is_some_and(|i| !i.is_empty())).then(|| { let mut i = floats(&v["imag"]); i.resize(y.len(), 0.0); i });
-        return Ok(Sig { x, y, im, log: s(ax, "kind") == "VK_FREQUENCY" })
-    }
-    if let Some(v) = resp["values"].as_array().into_iter().flatten().find(|v| same_signal(expr, v)) { return Ok(Sig::real(vec![0.0], vec![v["value"].as_f64().unwrap_or(f64::NAN)])) }
-    Err(format!("no `{expr}` in this run; it has {}", names_of(resp)))
+    let mut cache = SigCache::new(resp);
+    let arc = cache.get(expr)?;
+    drop(cache);
+    Ok(Arc::try_unwrap(arc).unwrap_or_else(|a| (*a).clone()))
 }
 
 // ---- measures --------------------------------------------------------------------------------------------------------------
@@ -189,13 +235,12 @@ pub fn parse_measures(v: &Value) -> Result<Vec<(String, Meas)>, String> {
     }
     Ok(out)
 }
-/// The measures of a finished run: {name: number}, a measure that could not be taken as "failed: why".
-pub fn measures_of(resp: &Value, meas: &[(String, Meas)]) -> Value {
+fn measures_of_cached(cache: &mut SigCache<'_>, meas: &[(String, Meas)]) -> Value {
     let mut out = Map::new();
     for (name, m) in meas {
         let v = match m {
-            Meas::Hub { measure, of, params } => sig_of(resp, of).and_then(|sig| kw::measure(measure, params, &sig)).map(|v| round_all(&v)),
-            Meas::Raw(_) => match resp["measures"].as_array().into_iter().flatten().find(|x| s(x, "name").eq_ignore_ascii_case(name)) {
+            Meas::Hub { measure, of, params } => cache.get(of).and_then(|sig| kw::measure(measure, params, &sig)).map(|v| round_all(&v)),
+            Meas::Raw(_) => match cache.resp["measures"].as_array().into_iter().flatten().find(|x| s(x, "name").eq_ignore_ascii_case(name)) {
                 Some(x) if x["failed"] != true => Ok(r6(x["value"].as_f64().unwrap_or(f64::NAN))),
                 Some(x) => Err(if s(x, "error").is_empty() { "ngspice gave no value (the condition never happened in the data)".to_string() } else { s(x, "error").chars().take(160).collect() }),
                 None => Err("ngspice answered no such measure".into()) },
@@ -203,6 +248,11 @@ pub fn measures_of(resp: &Value, meas: &[(String, Meas)]) -> Value {
         out.insert(name.clone(), v.unwrap_or_else(|e| json!(format!("failed: {e}"))));
     }
     Value::Object(out)
+}
+/// The measures of a finished run: {name: number}, a measure that could not be taken as "failed: why".
+pub fn measures_of(resp: &Value, meas: &[(String, Meas)]) -> Value {
+    let mut cache = SigCache::new(resp);
+    measures_of_cached(&mut cache, meas)
 }
 /// A run's problems as lines: the fork's, else what ngspice's console says, else the status in words. Errors first, eight at most.
 pub fn problem_lines(resp: &Value) -> Vec<String> {
@@ -301,8 +351,8 @@ struct Sim<'a> { c: &'a dyn Call, path: &'a str, ctx: &'a Ctx, doc: Value,
     breaks: Vec<Value>, retries: Vec<String>,
     /// What this op's first run needed to converge (its place in RETRY): its later runs (a sweep's, a tune's) start with it.
     rung: Option<usize>,
-    /// The model files of the project and the libraries, read once a call.
-    scanned: Option<Vec<(String, &'static str, Vec<kp::ModelDef>)>> }
+    /// The model files of the project and the libraries, indexed once a call.
+    scanned: Option<kp::ModelIndex> }
 
 impl Sim<'_> {
     /// One command; KiCad's task gate (a check or a refill is running) is waited out as `kicad_edit` does.
@@ -317,13 +367,13 @@ impl Sim<'_> {
     }
     /// The model files on this machine: the project's own, then the libraries'.
     /// (Read off the runtime's threads: hundreds of files, megabytes each.)
-    async fn scanned(&mut self) -> &Vec<(String, &'static str, Vec<kp::ModelDef>)> {
+    async fn scanned(&mut self) -> &kp::ModelIndex {
         if self.scanned.is_none() {
             let (project, libs) = (self.ctx.project_dir.clone(), self.ctx.libs.clone());
             self.scanned = Some(tokio::task::spawn_blocking(move || { let mut all = vec![];
                 for (p, defs) in kp::scan(&project, 3) { all.push((p.strip_prefix(&project).map(slash_rel).unwrap_or_else(|_| p.to_string_lossy().into_owned()), "project", defs)) }
                 for (dir, what) in &libs { for (p, defs) in kp::scan(dir, 2) { all.push((p.to_string_lossy().into_owned(), *what, defs)) } }
-                all }).await.unwrap_or_default());
+                kp::ModelIndex::build(all) }).await.unwrap_or_default());
         }
         self.scanned.as_ref().unwrap()
     }
@@ -488,7 +538,7 @@ impl Sim<'_> {
                         if !mpn.is_empty() { row["mpn"] = json!(mpn); if !maker.is_empty() { row["maker"] = json!(maker) } }
                         let entry = s(m, "lib_id").rsplit(':').next().unwrap_or(""); let wanted = m["fields"].as_array().into_iter().flatten().find(|f| s(f, "name") == "Sim.Name").map(|f| s(f, "value")).unwrap_or("");
                         let names = [mpn.as_str(), s(m, "value"), entry, wanted];
-                        let found = kp::lookup(&names, self.scanned().await);
+                        let found = self.scanned().await.lookup(&names);
                         self.lookups.push(json!({"ref": s(m, "reference"), "names": names.iter().filter(|n| !n.is_empty()).collect::<Vec<_>>(), "found": found.iter().map(|f| json!({"file": f.file, "name": f.def.name, "from": f.source})).collect::<Vec<_>>()}));
                         if found.is_empty() { vendor = true } else { row["found"] = json!(found.iter().map(kp::Found::row).collect::<Vec<_>>()) }
                     }
@@ -595,10 +645,11 @@ impl Sim<'_> {
                     if !vals.is_empty() { out["values"] = Value::Object(vals.iter().take(40).map(|v| ((if s(v, "signal").is_empty() { s(v, "name") } else { s(v, "signal") }).to_string(), r6(v["value"].as_f64().unwrap_or(f64::NAN)))).collect());
                         if vals.len() > 40 { out["more_values"] = json!(vals.len() - 40) } }
                     let (mut lines, mut waves) = (Map::new(), Map::new()); let n = match &op["waves"] { Value::Number(n) => n.as_u64().unwrap_or(40).clamp(4, 400) as usize, Value::Bool(true) => 40, _ => 0 };
-                    for a in &asked { match sig_of(&r, a) { Ok(sig) if sig.len() > 1 => { lines.insert(a.clone(), kw::summary(&sig, 4)); if n > 0 { waves.insert(a.clone(), kw::compact(&sig, n, 4)); } }
+                    let mut sig_cache = SigCache::new(&r);
+                    for a in &asked { match sig_cache.get(a) { Ok(sig) if sig.len() > 1 => { lines.insert(a.clone(), kw::summary(&sig, 4)); if n > 0 { waves.insert(a.clone(), kw::compact(&sig, n, 4)); } }
                         Ok(_) => {} Err(e) => { lines.insert(a.clone(), json!(format!("failed: {e}"))); } } }
                     if !lines.is_empty() { out["signals"] = Value::Object(lines) } if !waves.is_empty() { out["waves"] = Value::Object(waves) }
-                    if !meas.is_empty() { out["measures"] = measures_of(&r, &meas) }
+                    if !meas.is_empty() { out["measures"] = measures_of_cached(&mut sig_cache, &meas) }
                     if let Some(v) = r["vectors"].as_array().into_iter().flatten().find(|v| v["length"].as_u64().unwrap_or(0) > v["real"].as_array().map_or(0, Vec::len) as u64 && v["real"].as_array().is_some_and(|a| !a.is_empty())) {
                         let (have, of) = (v["real"].as_array().map_or(0, Vec::len), v["length"].as_u64().unwrap_or(0));
                         let how = if s(&r, "thinning") == "TH_MIN_MAX" { "of each stretch of the run the points where a signal read is lowest and highest: no peak or dip is lost, the points are not evenly spaced; summaries and measures are of those".to_string() }
@@ -624,13 +675,14 @@ impl Sim<'_> {
                 let b = &nl["broken"][0];
                 if s(b, "pin_node").is_empty() { let why: Vec<String> = nl["problems"].as_array().into_iter().flatten().map(kp::problem_line).collect(); return Err(if why.is_empty() { format!("{at} is not a pin of this schematic") } else { why.join("; ") }) }
                 let node = s(b, "pin_node").to_string(); let branch = format!("{}#branch", s(b, "insert").split_whitespace().next().unwrap_or("").to_ascii_lowercase());
-                let signals = [node.clone(), branch.clone()]; let mut got: Vec<(Sig, Sig)> = vec![]; let started = std::time::Instant::now();
+                let signals = [node.clone(), branch.clone()]; let mut got: Vec<(Arc<Sig>, Arc<Sig>)> = vec![]; let started = std::time::Instant::now();
                 // three runs: neither source (what the circuit's own AC sources put at the cut, taken out of the other two), the voltage, the current
                 for (v, i) in [(0, 0), (1, 0), (0, 1)] {
                     self.breaks = cut(v, i).as_array().cloned().unwrap_or_default();
                     let r = self.exec(&command, &op["directives"], fixed.clone(), &signals, &[], op).await; self.breaks.clear(); let r = r?;
                     if s(&r, "status") != "SIM_OK" { return Err(Self::failed(&r)) }
-                    got.push((sig_of(&r, &node)?, sig_of(&r, &branch)?));
+                    let mut cache = SigCache::new(&r);
+                    got.push((cache.get(&node)?, cache.get(&branch)?));
                 }
                 let t = kw::tian(&kw::minus(&got[1].0, &got[0].0), &kw::minus(&got[1].1, &got[0].1), &kw::minus(&got[2].0, &got[0].0), &kw::minus(&got[2].1, &got[0].1))?;
                 let m = |name: &str| match kw::measure(name, &json!({}), &t) { Ok(v) => round_all(&v), Err(e) => json!(format!("none: {e}")) };

@@ -5,6 +5,7 @@
 use crate::fab::{drc, model::{self, Limit, Opts, Profile, Sel}, project::Choice};
 use crate::files::kicad::findings::{Anchor, Finding};
 use serde_json::{json, Value};
+use std::collections::{HashMap, HashSet};
 
 pub fn finding(source: &str, severity: &str, rule: &str, title: String, detail: String, anchors: Vec<Anchor>, fix: &str) -> Finding {
     Finding { id: String::new(), source: source.into(), severity: severity.into(), rule: rule.into(), title, detail, anchors, fix: fix.into() }
@@ -24,54 +25,119 @@ pub struct Usage {
     /// the narrowest track and where, the smallest via (diameter, drill) and where, the smallest pad hole
     pub track_min: Option<(f64, Anchor)>, pub via_min: Option<(f64, f64, Anchor)>, pub drill_min: Option<(f64, Anchor)>,
     pub parts: Vec<Part>,
+    pub has_fills: bool,
 }
 fn num_after(block: &str, key: &str) -> Option<f64> { let i = block.find(key)? + key.len(); block[i..].split(|c: char| c == ')' || c.is_whitespace()).find(|s| !s.is_empty())?.parse().ok() }
 fn str_after(block: &str, key: &str) -> String { block.find(key).map(|i| block[i + key.len()..].split('"').nth(1).unwrap_or("").to_string()).unwrap_or_default() }
-/// The top-level forms of a kind ("segment", "via", "footprint"): each from its start to the next top-level form.
-fn blocks<'a>(text: &'a str, kind: &str) -> Vec<&'a str> {
-    let open = format!("\n\t({kind}"); let mut v = vec![];
-    let mut at = 0;
-    while let Some(i) = text[at..].find(&open) {
-        let s = at + i + 1; let e = text[s + 1..].find("\n\t(").map_or(text.len(), |j| s + 1 + j);
-        v.push(&text[s..e]); at = e;
-    }
-    v
-}
-/// Scan a .kicad_pcb (stock or the fork's format) for what the review compares with the fab: layers, thickness, the narrowest
-/// track, the smallest via and hole, and every footprint's side and place.
+/// Scan a .kicad_pcb (stock or the fork's format) in a single pass for what the review compares with the fab:
+/// layers, thickness, filled zones, the narrowest track, the smallest via and hole, and every footprint's side and place.
 pub fn usage(pcb: &str) -> Usage {
     let mut u = Usage::default();
-    let b = crate::fab::project::board_opts(pcb);
-    u.copper_layers = b["layers"].as_u64().unwrap_or(0) as usize; u.thickness = b["thickness_mm"].as_f64();
-    for s in blocks(pcb, "segment").into_iter().chain(blocks(pcb, "arc")) {
-        if let Some(w) = num_after(s, "(width ") { if w > 0.0 && u.track_min.as_ref().map_or(true, |(m, _)| w < *m) {
-            let a = Anchor { doc: "pcb".into(), text: format!("Track [{}] on {}", str_after(s, "(net "), str_after(s, "(layer ")), net: str_after(s, "(net "), layer: str_after(s, "(layer "), uuid: str_after(s, "(uuid "), x: num_after(s, "(start ").unwrap_or(0.0), y: s.find("(start ").and_then(|i| s[i + 7..].split_whitespace().nth(1)).and_then(|t| t.trim_end_matches(')').parse().ok()).unwrap_or(0.0), at: true, ..Default::default() };
-            u.track_min = Some((w, a)) } }
-    }
-    for v in blocks(pcb, "via") {
-        let (Some(d), Some(h)) = (num_after(v, "(size "), num_after(v, "(drill ")) else { continue };
-        if u.via_min.as_ref().map_or(true, |(_, mh, _)| h < *mh) {
-            let (x, y) = v.find("(at ").map(|i| { let mut it = v[i + 4..].split(|c: char| c.is_whitespace() || c == ')').filter(|s| !s.is_empty()); (it.next().and_then(|s| s.parse().ok()).unwrap_or(0.0), it.next().and_then(|s| s.parse().ok()).unwrap_or(0.0)) }).unwrap_or((0.0, 0.0));
-            let micro = { let h = v.trim_start(); h.starts_with("(via micro") || h.starts_with("(via blind") || v.contains("(type micro)") || v.contains("(type blind)") };
-            u.via_min = Some((d, h, Anchor { doc: "pcb".into(), text: format!("{}Via [{}]", if micro { "Micro " } else { "" }, str_after(v, "(net ")), net: str_after(v, "(net "), uuid: str_after(v, "(uuid "), x, y, at: true, ..Default::default() }))
+    let mut seg_min: Option<(f64, Anchor)> = None;
+    let mut arc_min: Option<(f64, Anchor)> = None;
+    let mut saw_block = false;
+    let mut at = 0usize;
+    while let Some(rel) = pcb[at..].find("\n\t(") {
+        saw_block = true;
+        let s = at + rel + 1;
+        let e = pcb[s + 1..].find("\n\t(").map_or(pcb.len(), |j| s + 1 + j);
+        let blk = &pcb[s..e];
+        at = e;
+        if blk.starts_with("\t(segment") || blk.starts_with("\t(arc") {
+            let slot = if blk.starts_with("\t(segment") { &mut seg_min } else { &mut arc_min };
+            if let Some(w) = num_after(blk, "(width ") {
+                if w > 0.0 && slot.as_ref().map_or(true, |(m, _)| w < *m) {
+                    let net = str_after(blk, "(net ");
+                    let layer = str_after(blk, "(layer ");
+                    let a = Anchor {
+                        doc: "pcb".into(),
+                        text: format!("Track [{net}] on {layer}"),
+                        net,
+                        layer,
+                        uuid: str_after(blk, "(uuid "),
+                        x: num_after(blk, "(start ").unwrap_or(0.0),
+                        y: blk.find("(start ").and_then(|i| blk[i + 7..].split_whitespace().nth(1)).and_then(|t| t.trim_end_matches(')').parse().ok()).unwrap_or(0.0),
+                        at: true,
+                        ..Default::default()
+                    };
+                    *slot = Some((w, a));
+                }
+            }
+        } else if blk.starts_with("\t(via") {
+            let (Some(d), Some(h)) = (num_after(blk, "(size "), num_after(blk, "(drill ")) else { continue };
+            if u.via_min.as_ref().map_or(true, |(_, mh, _)| h < *mh) {
+                let (x, y) = blk.find("(at ").map(|i| {
+                    let mut it = blk[i + 4..].split(|c: char| c.is_whitespace() || c == ')').filter(|s| !s.is_empty());
+                    (it.next().and_then(|s| s.parse().ok()).unwrap_or(0.0), it.next().and_then(|s| s.parse().ok()).unwrap_or(0.0))
+                }).unwrap_or((0.0, 0.0));
+                let micro = { let h = blk.trim_start(); h.starts_with("(via micro") || h.starts_with("(via blind") || blk.contains("(type micro)") || blk.contains("(type blind)") };
+                let net = str_after(blk, "(net ");
+                u.via_min = Some((d, h, Anchor {
+                    doc: "pcb".into(),
+                    text: format!("{}Via [{net}]", if micro { "Micro " } else { "" }),
+                    net,
+                    uuid: str_after(blk, "(uuid "),
+                    x,
+                    y,
+                    at: true,
+                    ..Default::default()
+                }));
+            }
+        } else if blk.starts_with("\t(footprint") {
+            let r = blk.find("(property \"Reference\" ").map(|i| blk[i + 22..].split('"').nth(1).unwrap_or("").to_string()).unwrap_or_default();
+            let layer = blk.find("(layer ").map(|i| blk[i + 7..].split('"').nth(1).unwrap_or("").to_string()).unwrap_or_default();
+            let place = blk.find("(translate ").map(|i| i + 11).or_else(|| blk.find("\n\t\t(at ").map(|i| i + 7));
+            let mut it = place.map(|i| blk[i..].split(|c: char| c.is_whitespace() || c == ')').filter(|s| !s.is_empty()).take(3).map(|s| s.parse::<f64>().unwrap_or(0.0)).collect::<Vec<_>>()).unwrap_or_default().into_iter();
+            let (x, y) = (it.next().unwrap_or(0.0), it.next().unwrap_or(0.0));
+            let rot = blk.find("(rotate ").and_then(|i| blk[i + 8..].split(')').next()?.trim().parse().ok()).or(it.next()).unwrap_or(0.0);
+            let value = blk.find("(property \"Value\" ").map(|i| blk[i + 18..].split('"').nth(1).unwrap_or("").to_string()).unwrap_or_default();
+            let smd = blk.contains("(attr smd");
+            for p in blk.split("(pad ").skip(1) {
+                if p.contains(" thru_hole ") || p.contains(" np_thru_hole ") {
+                    if let Some(d) = num_after(p, "(drill ").filter(|d| *d > 0.0) {
+                        if u.drill_min.as_ref().map_or(true, |(m, _)| d < *m) {
+                            let pad_num = p.split('"').nth(1).unwrap_or("");
+                            u.drill_min = Some((d, Anchor {
+                                doc: "pcb".into(),
+                                text: format!("Pad {pad_num} of {r}"),
+                                reference: r.clone(),
+                                pin: format!("{r}.{pad_num}"),
+                                ..Default::default()
+                            }));
+                        }
+                    }
+                }
+            }
+            if !r.is_empty() { u.parts.push(Part { reference: r, layer, x, y, rot, smd, value }) }
+        } else if blk.starts_with("\t(zone") {
+            if !u.has_fills && blk.contains("(filled_polygon") { u.has_fills = true; }
+        } else if blk.starts_with("\t(layers") {
+            if u.copper_layers == 0 {
+                u.copper_layers = blk.lines().filter(|l| { let l = l.trim(); l.starts_with('(') && l.split('"').nth(1).map_or(false, |n| n.ends_with(".Cu")) }).count();
+            }
+        } else if blk.starts_with("\t(general") || blk.starts_with("\t(setup") {
+            if u.thickness.is_none() {
+                if let Some(i) = blk.find("(thickness ") {
+                    u.thickness = blk[i + 11..].split(')').next().and_then(|s| s.trim().parse::<f64>().ok());
+                }
+            }
         }
     }
-    for f in blocks(pcb, "footprint") {
-        let r = f.find("(property \"Reference\" ").map(|i| f[i + 22..].split('"').nth(1).unwrap_or("").to_string()).unwrap_or_default();
-        let layer = f.find("(layer ").map(|i| f[i + 7..].split('"').nth(1).unwrap_or("").to_string()).unwrap_or_default();
-        let place = f.find("(translate ").map(|i| i + 11).or_else(|| f.find("\n\t\t(at ").map(|i| i + 7));
-        let mut it = place.map(|i| f[i..].split(|c: char| c.is_whitespace() || c == ')').filter(|s| !s.is_empty()).take(3).map(|s| s.parse::<f64>().unwrap_or(0.0)).collect::<Vec<_>>()).unwrap_or_default().into_iter();
-        let (x, y) = (it.next().unwrap_or(0.0), it.next().unwrap_or(0.0));
-        let rot = f.find("(rotate ").and_then(|i| f[i + 8..].split(')').next()?.trim().parse().ok()).or(it.next()).unwrap_or(0.0);
-        let value = f.find("(property \"Value\" ").map(|i| f[i + 18..].split('"').nth(1).unwrap_or("").to_string()).unwrap_or_default();
-        let smd = f.contains("(attr smd");
-        for p in f.split("(pad ").skip(1) {
-            if p.contains(" thru_hole ") || p.contains(" np_thru_hole ") { if let Some(d) = num_after(p, "(drill ").filter(|d| *d > 0.0) {
-                if u.drill_min.as_ref().map_or(true, |(m, _)| d < *m) { u.drill_min = Some((d, Anchor { doc: "pcb".into(), text: format!("Pad {} of {r}", p.split('"').nth(1).unwrap_or("")), reference: r.clone(), pin: format!("{r}.{}", p.split('"').nth(1).unwrap_or("")), ..Default::default() })) }
-            } }
-        }
-        if !r.is_empty() { u.parts.push(Part { reference: r, layer, x, y, rot, smd, value }) }
+    if !saw_block {
+        let b = crate::fab::project::board_opts(pcb);
+        u.copper_layers = b["layers"].as_u64().unwrap_or(0) as usize;
+        u.thickness = b["thickness_mm"].as_f64();
+        u.has_fills = pcb.contains("(filled_polygon");
+    } else if u.copper_layers == 0 || u.thickness.is_none() {
+        let b = crate::fab::project::board_opts(pcb);
+        if u.copper_layers == 0 { u.copper_layers = b["layers"].as_u64().unwrap_or(0) as usize; }
+        if u.thickness.is_none() { u.thickness = b["thickness_mm"].as_f64(); }
     }
+    u.track_min = match (seg_min, arc_min) {
+        (Some(s), Some(a)) => if a.0 < s.0 { Some(a) } else { Some(s) },
+        (Some(s), None) => Some(s),
+        (None, a) => a,
+    };
     u
 }
 
@@ -269,11 +335,26 @@ pub fn assembly(u: &Usage, pos: Option<(&str, &str)>, assembled: bool) -> Vec<Fi
         if !u.parts.iter().any(|p| p.reference.to_ascii_uppercase().starts_with("FID")) { v.push(finding("assembly", "warning", "asm_fiducials", "No fiducials, and the standard assembly service needs them".into(), "Three or four 1 mm copper fiducials in a 2 mm mask opening, 3.35 mm or more from the edge (or on the panel's rails).".into(), vec![], "Add fiducials (Fiducial footprints) or ask for them on the panel rails")) }
     }
     if let Some((name, text)) = pos {
-        let mut rows: Vec<(String, String)> = vec![];
-        for l in text.lines().skip(1) { let c: Vec<&str> = l.split(',').map(|x| x.trim().trim_matches('"')).collect(); if c.len() >= 4 { rows.push((c[0].to_string(), c[3].to_string())) } }
-        let missing: Vec<&Part> = u.parts.iter().filter(|p| p.smd && !p.reference.to_ascii_uppercase().starts_with("FID") && !rows.iter().any(|(r, _)| r == &p.reference)).collect();
+        let mut rows: Vec<(&str, &str)> = vec![];
+        let mut row_refs: HashSet<&str> = HashSet::new();
+        for l in text.lines().skip(1) {
+            let mut it = l.split(',').map(|x| x.trim().trim_matches('"'));
+            if let (Some(r), Some(_), Some(_), Some(side)) = (it.next(), it.next(), it.next(), it.next()) {
+                rows.push((r, side));
+                row_refs.insert(r);
+            }
+        }
+        let missing: Vec<&Part> = u.parts.iter().filter(|p| p.smd && !p.reference.to_ascii_uppercase().starts_with("FID") && !row_refs.contains(p.reference.as_str())).collect();
         if !missing.is_empty() { v.push(finding("assembly", "warning", "asm_pos_missing", format!("{} placed parts are not in {name}: {}", missing.len(), missing.iter().take(8).map(|p| p.reference.as_str()).collect::<Vec<_>>().join(", ")), "The placement file is older than the board, or these parts are excluded.".into(), missing.iter().take(12).map(|p| part_anchor(&p.reference, &p.layer, p.x, p.y)).collect(), "Export the placement file again from the saved board")) }
-        let wrong: Vec<String> = rows.iter().filter_map(|(r, side)| { let p = u.parts.iter().find(|p| &p.reference == r)?; let bot = side.to_ascii_lowercase().starts_with('b'); ((p.layer == "B.Cu") != bot).then(|| r.clone()) }).collect();
+        let mut parts_by_ref: HashMap<&str, &Part> = HashMap::with_capacity(u.parts.len());
+        for p in &u.parts {
+            parts_by_ref.entry(p.reference.as_str()).or_insert(p);
+        }
+        let wrong: Vec<String> = rows.iter().filter_map(|&(r, side)| {
+            let p = parts_by_ref.get(r)?;
+            let bot = side.to_ascii_lowercase().starts_with('b');
+            ((p.layer == "B.Cu") != bot).then(|| r.to_string())
+        }).collect();
         if !wrong.is_empty() { v.push(finding("assembly", "error", "asm_pos_side", format!("{name} puts {} on the other side than the board: {}", wrong.len(), wrong.iter().take(8).cloned().collect::<Vec<_>>().join(", ")), String::new(), vec![file_anchor(name)], "Export the placement file again from the saved board")) }
     }
     v

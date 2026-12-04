@@ -1,7 +1,18 @@
 //! Pictures of a model with no window: `solidcraft-cli snapshot --in <file> --out <png> --view <name> --width W --height H`.
 //! One process per view, each bounded ([`LIMIT`]): a kernel that stalls on a file is killed and the caller falls back to the hub's
 //! own mesher (`kicad::vrender`). The CLI never gets a display (it draws off screen), so nothing appears on the person's screen.
-use std::{path::{Path, PathBuf}, process::Stdio, time::Duration};
+use std::{path::{Path, PathBuf}, process::Stdio, sync::{atomic::{AtomicU64, Ordering}, Arc}, time::Duration};
+
+static PART_SEQ: AtomicU64 = AtomicU64::new(0);
+
+struct PartGuard(Option<PathBuf>);
+impl Drop for PartGuard {
+    fn drop(&mut self) {
+        if let Some(p) = self.0.take() {
+            let _ = std::fs::remove_file(p);
+        }
+    }
+}
 
 /// The longest one view may take (a 76 MB assembly's import is tens of seconds; past this the kernel is taken as stalled).
 pub const LIMIT: Duration = Duration::from_secs(180);
@@ -25,7 +36,9 @@ pub fn is_png(f: &Path) -> bool { let mut b = [0u8; 8]; std::fs::File::open(f).a
 /// One view of `src` written to `out` (through a part file, renamed when whole). Err says why, and leaves nothing behind.
 pub async fn snapshot(cli: &Path, src: &Path, out: &Path, view: &str, w: u32, h: u32, limit: Duration) -> Result<(), String> {
     if !VIEWS.contains(&view) { return Err(format!("unknown view {view}")) }
-    let part: PathBuf = out.with_extension(format!("part-{}.png", std::process::id()));
+    let seq = PART_SEQ.fetch_add(1, Ordering::Relaxed);
+    let part: PathBuf = out.with_extension(format!("part-{}-{seq}.png", std::process::id()));
+    let mut part_guard = PartGuard(Some(part.clone()));
     let mut c = crate::proc::tokio_cmd(crate::proc::Kind::Local, cli);
     c.args(args(src, &part, view, w, h)).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped())
         .env_remove("DISPLAY").env_remove("WAYLAND_DISPLAY").kill_on_drop(true);
@@ -38,18 +51,53 @@ pub async fn snapshot(cli: &Path, src: &Path, out: &Path, view: &str, w: u32, h:
         Ok(Ok(_)) if !is_png(&part) => Err("solidcraft-cli wrote no picture".into()),
         Ok(Ok(_)) => crate::plat::fs::rename(&part, out).map_err(|e| format!("could not publish {}: {e}", out.display())),
     };
-    if r.is_err() { let _ = std::fs::remove_file(&part); }
+    if r.is_ok() { part_guard.0 = None; }
     r
 }
 /// Every view of `src` into `out_dir` as `<stem>.<view>.png`, in order. The first failure stops it (the caller falls back whole).
 pub async fn views(cli: &Path, src: &Path, out_dir: &Path, stem: &str, views: &[String], w: u32, h: u32) -> Result<Vec<String>, String> {
-    let mut paths = Vec::with_capacity(views.len());
-    for v in views {
-        let out = out_dir.join(format!("{stem}.{v}.png"));
-        snapshot(cli, src, &out, v, w, h, LIMIT).await?;
-        paths.push(out.to_string_lossy().into_owned());
+    if views.is_empty() { return Ok(Vec::new()) }
+    if views.len() == 1 {
+        let out = out_dir.join(format!("{stem}.{}.png", views[0]));
+        snapshot(cli, src, &out, &views[0], w, h, LIMIT).await?;
+        return Ok(vec![out.to_string_lossy().into_owned()]);
     }
-    Ok(paths)
+    let max_conc = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(2)
+        .clamp(1, 4)
+        .min(views.len());
+    let sem = Arc::new(tokio::sync::Semaphore::new(max_conc));
+    let mut set = tokio::task::JoinSet::new();
+    for (idx, v) in views.iter().enumerate() {
+        let cli = cli.to_path_buf();
+        let src = src.to_path_buf();
+        let out = out_dir.join(format!("{stem}.{v}.png"));
+        let view = v.clone();
+        let sem = sem.clone();
+        set.spawn(async move {
+            let _permit = sem.acquire_owned().await.map_err(|_| "snapshot cancelled".to_string())?;
+            snapshot(&cli, &src, &out, &view, w, h, LIMIT).await?;
+            Ok::<(usize, String), String>((idx, out.to_string_lossy().into_owned()))
+        });
+    }
+    let mut paths: Vec<Option<String>> = vec![None; views.len()];
+    while let Some(res) = set.join_next().await {
+        match res {
+            Ok(Ok((idx, path))) => paths[idx] = Some(path),
+            Ok(Err(e)) => {
+                set.abort_all();
+                while set.join_next().await.is_some() {}
+                return Err(e);
+            }
+            Err(e) => {
+                set.abort_all();
+                while set.join_next().await.is_some() {}
+                return Err(format!("snapshot task failed: {e}"));
+            }
+        }
+    }
+    Ok(paths.into_iter().map(|p| p.unwrap_or_default()).collect())
 }
 
 #[cfg(test)]

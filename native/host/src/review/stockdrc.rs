@@ -11,8 +11,10 @@
 //!    drops to a note that says exactly what was run.
 //! The stock cli runs on the copy only, in the hub's cache; nothing is written beside the design. Linux, macOS and Windows install paths.
 use crate::files::kicad::findings::{self as fd, Anchor, Finding};
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 pub const SOURCE: &str = "stockdrc";
 pub const LABEL: &str = "Stock DRC (second opinion)";
@@ -49,16 +51,36 @@ fn candidates() -> Vec<PathBuf> {
     for d in std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()) { v.push(d.join(if cfg!(windows) { "kicad-cli.exe" } else { "kicad-cli" })) }
     v
 }
-/// The stock KiCad 10.0.x kicad-cli on this machine, with its version.
+/// The stock KiCad 10.0.x kicad-cli on this machine, with its version (cached per runtime CLI path).
 pub async fn find(runtime_cli: &str) -> Option<(PathBuf, String)> {
-    let mut seen = std::collections::HashSet::new();
+    static CACHE: OnceLock<Mutex<HashMap<String, (Instant, Option<(PathBuf, String)>)>>> = OnceLock::new();
+    let env_override = std::env::var_os("BACKPLANE_STOCK_KICAD_CLI").is_some();
+    if !env_override {
+        if let Some((at, hit)) = CACHE.get_or_init(Default::default).lock().unwrap().get(runtime_cli).cloned() {
+            let fresh = match &hit {
+                Some((p, _)) => at.elapsed() < Duration::from_secs(300) && p.is_file(),
+                None => at.elapsed() < Duration::from_secs(60),
+            };
+            if fresh { return hit }
+        }
+    }
+    let mut seen = HashSet::new();
+    let mut found = None;
     for c in candidates() {
         if !c.is_file() || ours(&c, runtime_cli) || !seen.insert(std::fs::canonicalize(&c).unwrap_or(c.clone())) { continue }
         let cli = c.clone();
         let o = tokio::task::spawn_blocking(move || crate::files::kicad::ipc::cli_version_output_path(&cli)).await.ok().flatten();
-        if let Some(o) = o.filter(|o| o.status.success()) { if let Some(v) = stock_version(&String::from_utf8_lossy(&o.stdout)) { return Some((c, v)) } }
+        if let Some(o) = o.filter(|o| o.status.success()) {
+            if let Some(v) = stock_version(&String::from_utf8_lossy(&o.stdout)) {
+                found = Some((c, v));
+                break;
+            }
+        }
     }
-    None
+    if !env_override {
+        CACHE.get_or_init(Default::default).lock().unwrap().insert(runtime_cli.to_string(), (Instant::now(), found.clone()));
+    }
+    found
 }
 
 /// A violation's key parts: its type, its items (KIIDs), its places (0.01 mm).
@@ -67,9 +89,25 @@ fn places(f: &Finding) -> Vec<(i64, i64)> { let mut v: Vec<(i64, i64)> = f.ancho
 /// The violations stock reports that the runtime's DRC did not: same type and the same items, or (KIIDs differ after the export) the
 /// same type at the same places, count as the same. Unconnected items, library checks and exclusions are left out (not this class).
 pub fn extra(stock: &[Finding], fork: &[Finding]) -> Vec<Finding> {
-    stock.iter().filter(|s| s.rule != "unconnected_items" && !fd::library_rule("drc", &s.rule) && matches!(s.severity.as_str(), "error" | "warning"))
-        .filter(|s| !fork.iter().any(|f| f.rule == s.rule && ((!items(s).is_empty() && items(f) == items(s)) || (!places(s).is_empty() && places(f) == places(s)))))
-        .cloned().collect()
+    let mut fork_items: HashSet<(&str, Vec<String>)> = HashSet::with_capacity(fork.len());
+    let mut fork_places: HashSet<(&str, Vec<(i64, i64)>)> = HashSet::with_capacity(fork.len());
+    for f in fork {
+        let it = items(f);
+        if !it.is_empty() { fork_items.insert((f.rule.as_str(), it)); }
+        let pl = places(f);
+        if !pl.is_empty() { fork_places.insert((f.rule.as_str(), pl)); }
+    }
+    stock.iter()
+        .filter(|s| s.rule != "unconnected_items" && !fd::library_rule("drc", &s.rule) && matches!(s.severity.as_str(), "error" | "warning"))
+        .filter(|s| {
+            let it = items(s);
+            if !it.is_empty() && fork_items.contains(&(s.rule.as_str(), it)) { return false }
+            let pl = places(s);
+            if !pl.is_empty() && fork_places.contains(&(s.rule.as_str(), pl)) { return false }
+            true
+        })
+        .cloned()
+        .collect()
 }
 fn mine(severity: &str, rule: &str, title: String, detail: String, fix: &str) -> Finding {
     Finding { id: String::new(), source: SOURCE.into(), severity: severity.into(), rule: rule.into(), title, detail, anchors: vec![Anchor { doc: "pcb".into(), ..Default::default() }], fix: fix.into() }
@@ -159,9 +197,22 @@ pub async fn stock_drc(cache: &Path, runtime_cli: &str, stock: &Path, pro: &str)
 /// The review's DRC-trust findings for the project: the capability and fills always; the stock run when `run` (full and order scopes)
 /// and the runtime's own DRC is known (`fork`: its fresh findings).
 pub async fn check(hub: &std::sync::Arc<crate::hub::Hub>, pro: &str, pcb: &str, fork: Option<&[Finding]>, run: bool) -> (Vec<Finding>, Vec<String>) {
+    check_with_fills(hub, pro, pcb, fork, run, None).await
+}
+
+/// Like [`check`], accepting a pre-computed `has_fills` flag to avoid re-reading the `.kicad_pcb` on the async runtime.
+pub async fn check_with_fills(hub: &std::sync::Arc<crate::hub::Hub>, pro: &str, pcb: &str, fork: Option<&[Finding]>, run: bool, precomputed_fills: Option<bool>) -> (Vec<Finding>, Vec<String>) {
     let rt = crate::files::kicad::ipc::runtime(hub).await;
     let guard = guarded(&rt.caps, &rt.version);
-    let fills = std::fs::read_to_string(pcb).map(|t| has_fills(&t)).unwrap_or(false);
+    let fills = match precomputed_fills {
+        Some(f) => f,
+        None => {
+            let pcb_path = pcb.to_string();
+            tokio::task::spawn_blocking(move || std::fs::read_to_string(&pcb_path).map(|t| has_fills(&t)).unwrap_or(false))
+                .await
+                .unwrap_or(false)
+        }
+    };
     let stock = if !run { None } else {
         match find(&rt.cli).await {
             None => None,

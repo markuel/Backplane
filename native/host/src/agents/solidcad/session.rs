@@ -61,33 +61,45 @@ fn fail(v: Value) -> (bool, Value) { (false, v) }
 /// `v` with what the harness has to say beside it (an interrupted earlier call, a session that changed).
 fn noted(mut v: Value, notes: &[String]) -> Value { if !notes.is_empty() { v["earlier"] = json!(notes) } v }
 
+fn index_path_in(dir: &Path) -> PathBuf { dir.join("checkpoints.json") }
+fn checkpoints_in(dir: &Path) -> Vec<Checkpoint> { std::fs::read(index_path_in(dir)).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default() }
+fn ck_file_in(dir: &Path, id: u64) -> PathBuf { dir.join(format!("{id}.sc")) }
+fn put_index_in(dir: &Path, v: &[Checkpoint]) -> Result<(), String> {
+    std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    crate::agents::bundled::put(&index_path_in(dir), &serde_json::to_vec_pretty(v).map_err(|e| e.to_string())?).map_err(|e| e.to_string())
+}
+fn checkpoint_file_in(dir: &Path, file: &str, note: &str, force: bool) -> Result<Option<Checkpoint>, String> {
+    if crate::copy::on() { return Ok(None) }
+    let Ok(bytes) = std::fs::read(file) else { return Ok(None) };
+    let hash = sha(&bytes); let mut all = checkpoints_in(dir);
+    if !force && all.iter().rev().find(|c| c.file == file).map_or(false, |c| c.hash == hash) { return Ok(None) }
+    let id = all.iter().map(|c| c.id).max().unwrap_or(0) + 1;
+    std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    std::fs::write(ck_file_in(dir, id), &bytes).map_err(|e| format!("the checkpoint could not be written: {e}"))?;
+    let ck = Checkpoint { id, at: now(), file: file.to_string(), note: note.chars().take(200).collect(), bytes: bytes.len() as u64, hash };
+    all.push(ck.clone());
+    let ids: Vec<u64> = all.iter().map(|c| c.id).collect();
+    for gone in h::prune(&ids) { let _ = std::fs::remove_file(ck_file_in(dir, gone)); all.retain(|c| c.id != gone); }
+    put_index_in(dir, &all)?;
+    Ok(Some(ck))
+}
+
 impl Session {
     pub fn new(root: PathBuf, dir: PathBuf) -> Session { Session { root, dir, inner: Default::default(), interrupted: Default::default(), env: vec![], fixed_budget: None } }
     fn budget(&self, tool: &str, class: Class) -> Duration { self.fixed_budget.unwrap_or_else(|| h::budget(tool, class)) }
 
-    fn index_path(&self) -> PathBuf { self.dir.join("checkpoints.json") }
-    pub fn checkpoints(&self) -> Vec<Checkpoint> { std::fs::read(self.index_path()).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default() }
-    fn ck_file(&self, id: u64) -> PathBuf { self.dir.join(format!("{id}.sc")) }
-    fn put_index(&self, v: &[Checkpoint]) -> Result<(), String> {
-        std::fs::create_dir_all(&self.dir).map_err(|e| e.to_string())?;
-        crate::agents::bundled::put(&self.index_path(), &serde_json::to_vec_pretty(v).map_err(|e| e.to_string())?).map_err(|e| e.to_string())
-    }
+    pub fn checkpoints(&self) -> Vec<Checkpoint> { checkpoints_in(&self.dir) }
+    fn ck_file(&self, id: u64) -> PathBuf { ck_file_in(&self.dir, id) }
     /// Copies the design's file as it is on disk into the session's folder. None: nothing new to keep (no file yet, or the same bytes as
     /// the newest checkpoint of that file).
     pub fn checkpoint_file(&self, file: &str, note: &str, force: bool) -> Result<Option<Checkpoint>, String> {
-        if crate::copy::on() { return Ok(None) }
-        let Ok(bytes) = std::fs::read(file) else { return Ok(None) };
-        let hash = sha(&bytes); let mut all = self.checkpoints();
-        if !force && all.iter().rev().find(|c| c.file == file).map_or(false, |c| c.hash == hash) { return Ok(None) }
-        let id = all.iter().map(|c| c.id).max().unwrap_or(0) + 1;
-        std::fs::create_dir_all(&self.dir).map_err(|e| e.to_string())?;
-        std::fs::write(self.ck_file(id), &bytes).map_err(|e| format!("the checkpoint could not be written: {e}"))?;
-        let ck = Checkpoint { id, at: now(), file: file.to_string(), note: note.chars().take(200).collect(), bytes: bytes.len() as u64, hash };
-        all.push(ck.clone());
-        let ids: Vec<u64> = all.iter().map(|c| c.id).collect();
-        for gone in h::prune(&ids) { let _ = std::fs::remove_file(self.ck_file(gone)); all.retain(|c| c.id != gone); }
-        self.put_index(&all)?;
-        Ok(Some(ck))
+        checkpoint_file_in(&self.dir, file, note, force)
+    }
+    async fn checkpoint_file_async(&self, file: String, note: String, force: bool) -> Result<Option<Checkpoint>, String> {
+        let dir = self.dir.clone();
+        tokio::task::spawn_blocking(move || checkpoint_file_in(&dir, &file, &note, force))
+            .await
+            .map_err(|e| format!("the checkpoint could not be written: {e}"))?
     }
     /// Puts checkpoint `id` (the newest when None) back as its design file, keeping what is there now as a checkpoint of its own.
     fn restore_file(&self, id: Option<u64>) -> Result<(Checkpoint, Option<Checkpoint>), String> {
@@ -194,7 +206,7 @@ impl Session {
         touched.retain(|p| Path::new(p).starts_with(&self.root));
         if !touched.is_empty() { if let Err(why) = guard(touched).await { return fail(json!({"error": why})) } }
         let mut ck = None;
-        if changing { if let Some(f) = inner.design.clone() { match self.checkpoint_file(&f, &format!("before {tool}"), false) { Ok(c) => ck = c, Err(e) => notes.push(e) } } }
+        if changing { if let Some(f) = inner.design.clone() { match self.checkpoint_file_async(f, format!("before {tool}"), false).await { Ok(c) => ck = c, Err(e) => notes.push(e) } } }
         let flight = InFlight::new(&self.interrupted, tool, matches!(class, Class::Edit | Class::Replace | Class::Write));
         let got = inner.client.as_ref().unwrap().call(tool, &args, self.budget(tool, class)).await;
         flight.done();
@@ -255,14 +267,15 @@ impl Session {
                 let mut guard_ = self.inner.lock().await; let inner = &mut *guard_; let mut notes = vec![];
                 if let Err(e) = self.ensure(seam, inner, &mut notes).await { return fail(json!({"error": e})) }
                 let c = inner.client.as_ref().unwrap();
-                let (i, _) = Self::probe(c).await;
+                let i = c.call("inspect_design", &json!({"measure":false,"sketches":false,"timeline":false,"bodies":false,"joints":false}), PROBE).await.ok().filter(|r| !client::is_error(r)).and_then(|r| client::first_json(&r));
                 let Some(p) = i.as_ref().and_then(|i| i.get("path")).and_then(Value::as_str).map(str::to_string) else { return fail(json!({"error": format!("the design has no file yet: {}save {{path}} first, then checkpoint it", h::PREFIX)})) };
                 if i.as_ref().and_then(|i| i.get("dirty")).and_then(Value::as_bool).unwrap_or(false) && !crate::copy::on() {
                     if Path::new(&p).starts_with(&self.root) { if let Err(why) = guard(vec![p.clone()]).await { return fail(json!({"error": why})) } }
                     match c.call("save", &json!({}), self.budget("save", Class::Write)).await { Ok(r) if !client::is_error(&r) => {}, Ok(r) => return fail(json!({"error": client::first_text(&r)})), Err(e) => return fail(json!({"error": client::say(&e)})) }
                 }
                 inner.design = Some(p.clone());
-                match self.checkpoint_file(&p, a.get("note").and_then(Value::as_str).unwrap_or("saved by the agent"), true) {
+                let note = a.get("note").and_then(Value::as_str).unwrap_or("saved by the agent").to_string();
+                match self.checkpoint_file_async(p.clone(), note, true).await {
                     Ok(Some(c)) => (true, json!({"checkpoint": {"id": c.id, "file": c.file, "bytes": c.bytes}})),
                     Ok(None) => fail(json!({"error": format!("{p} could not be read")})), Err(e) => fail(json!({"error": e})) }
             }

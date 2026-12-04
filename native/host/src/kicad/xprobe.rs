@@ -155,9 +155,22 @@ pub fn selection_event(ev: &Value) -> Option<(&'static str, Names)> {
 
 // The project's names (`kicad.names`) -----------------------------------------------------------------------------------------
 
+/// Extract the head keyword bytes of a top-level S-expression form without building an `Sx` AST.
+fn form_head(b: &[u8]) -> &[u8] {
+    let mut i = 0;
+    while i < b.len() && b[i].is_ascii_whitespace() { i += 1; }
+    if b.get(i) != Some(&b'(') { return b""; }
+    i += 1;
+    while i < b.len() && b[i].is_ascii_whitespace() { i += 1; }
+    let start = i;
+    while i < b.len() && !b[i].is_ascii_whitespace() && b[i] != b'(' && b[i] != b')' { i += 1; }
+    &b[start..i]
+}
+
 /// A board's reference designators and net names.
 pub fn board_names(b: &[u8], refs: &mut BTreeSet<String>, nets: &mut BTreeSet<String>) {
     for f in sexpr::forms(b).unwrap_or_default() {
+        if !matches!(form_head(f), b"footprint" | b"module" | b"net") { continue }
         let x = sexpr::parse(f);
         match x.name() {
             "footprint" | "module" => {
@@ -175,6 +188,7 @@ pub fn board_names(b: &[u8], refs: &mut BTreeSet<String>, nets: &mut BTreeSet<St
 pub fn sheet_names(b: &[u8], refs: &mut BTreeSet<String>, nets: &mut BTreeSet<String>) -> Vec<String> {
     let mut subs = vec![];
     for f in sexpr::forms(b).unwrap_or_default() {
+        if !matches!(form_head(f), b"symbol" | b"label" | b"global_label" | b"hierarchical_label" | b"sheet") { continue }
         let x = sexpr::parse(f);
         match x.name() {
             "symbol" => {

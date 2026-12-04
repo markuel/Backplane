@@ -50,11 +50,11 @@ pub struct VLine { pub runs: Vec<VRun> }
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub struct VCur { pub x: usize, pub y: usize, pub visible: bool }
 
-enum Par { G, U { cp: u32, owe: u8 }, E, I(u8), C { pv: u8, ps: Vec<u32>, cur: u32, inter: u8 }, O { acc: Vec<u8>, esc: bool }, S { esc: bool } }
+enum Par { G, U { cp: u32, owe: u8 }, E, I(u8), C { pv: u8, ps: [u32; 32], len: u8, cur: u32, inter: u8 }, O { acc: Vec<u8>, esc: bool }, S { esc: bool } }
 
 pub struct Vt {
     cols: usize, rows: usize, top: usize, bot: usize,
-    scr: Vec<Vec<Cell>>, main: Option<Vec<Vec<Cell>>>,
+    scr: VecDeque<Vec<Cell>>, main: Option<VecDeque<Vec<Cell>>>,
     cur: Cur, saved: Cur, md: Modes, sb: VecDeque<Vec<Cell>>, title: String, out: Vec<u8>, par: Par,
 }
 
@@ -64,7 +64,7 @@ fn clampr(n: usize) -> usize { n.clamp(1, MAX_ROWS) }
 impl Vt {
     pub fn new(cols: usize, rows: usize) -> Vt { Vt::with_sb(clampc(cols), clampr(rows), VecDeque::new()) }
     fn with_sb(cols: usize, rows: usize, sb: VecDeque<Vec<Cell>>) -> Vt {
-        Vt { cols, rows, top: 0, bot: rows - 1, scr: vec![vec![Cell::blank(DEF); cols]; rows], main: None, cur: CUR0, saved: CUR0, md: MODES0, sb, title: String::new(), out: vec![], par: Par::G }
+        Vt { cols, rows, top: 0, bot: rows - 1, scr: VecDeque::from(vec![vec![Cell::blank(DEF); cols]; rows]), main: None, cur: CUR0, saved: CUR0, md: MODES0, sb, title: String::new(), out: vec![], par: Par::G }
     }
     pub fn cols(&self) -> usize { self.cols }
     pub fn rows(&self) -> usize { self.rows }
@@ -82,8 +82,17 @@ impl Vt {
     fn full(&self) -> bool { self.top == 0 && self.bot == self.rows - 1 }
     fn bcell(&self) -> Cell { Cell::blank(self.cur.pen.bg) }
     fn brow(&self) -> Vec<Cell> { vec![self.bcell(); self.cols] }
+    fn reset_row(&self, mut row: Vec<Cell>) -> Vec<Cell> { let c = self.bcell(); row.clear(); row.resize(self.cols, c); row }
     fn emit(&mut self, b: &[u8]) { if self.out.len() + b.len() <= MAX_REPLY { self.out.extend_from_slice(b) } }
-    fn push_sb(&mut self, row: Vec<Cell>) { if self.main.is_none() { if self.sb.len() >= SCROLLBACK { self.sb.pop_front(); } self.sb.push_back(row) } }
+    fn push_sb(&mut self, row: Vec<Cell>) -> Option<Vec<Cell>> {
+        if self.main.is_none() {
+            let evicted = if self.sb.len() >= SCROLLBACK { self.sb.pop_front() } else { None };
+            self.sb.push_back(row);
+            evicted
+        } else {
+            Some(row)
+        }
+    }
 
     // ---- cursor motion ----
     fn goto(&mut self, x: usize, y: usize) { self.cur.x = x.min(self.cols - 1); self.cur.y = y.min(self.rows - 1); self.cur.wrap = false }
@@ -96,31 +105,59 @@ impl Vt {
     fn btab(&mut self, n: usize) { self.goto(((self.cur.x + 7) >> 3).saturating_sub(n) << 3, self.cur.y) }
 
     // ---- scrolling ----
-    fn rot1(&mut self) { let blank = self.brow(); let gone = self.scr.remove(0); self.scr.push(blank); self.push_sb(gone) }
+    fn rot1(&mut self) {
+        let Some(gone) = self.scr.pop_front() else { return };
+        let blank = match self.push_sb(gone) { Some(reuse) => self.reset_row(reuse), None => self.brow() };
+        self.scr.push_back(blank);
+    }
     fn scroll_up(&mut self, n: usize) {
         if self.full() { for _ in 0..n.min(self.rows) { self.rot1() } }
         else {
             let (top, bot) = (self.top, self.bot); let k = n.min(bot + 1 - top);
             let to_sb = top == 0 && self.main.is_none();
-            let blank = self.brow();
-            for _ in 0..k { let gone = self.scr.remove(top); self.scr.insert(bot, blank.clone()); if to_sb { self.push_sb(gone) } }
+            for _ in 0..k {
+                let Some(gone) = self.scr.remove(top) else { break };
+                let blank = if to_sb {
+                    match self.push_sb(gone) { Some(reuse) => self.reset_row(reuse), None => self.brow() }
+                } else {
+                    self.reset_row(gone)
+                };
+                self.scr.insert(bot, blank);
+            }
         }
     }
-    fn scroll_down(&mut self, n: usize) { let (top, bot) = (self.top, self.bot); let blank = self.brow(); for _ in 0..n.min(bot + 1 - top) { self.scr.remove(bot); self.scr.insert(top, blank.clone()) } }
+    fn scroll_down(&mut self, n: usize) {
+        let (top, bot) = (self.top, self.bot);
+        for _ in 0..n.min(bot + 1 - top) {
+            let Some(gone) = self.scr.remove(bot) else { break };
+            let blank = self.reset_row(gone);
+            self.scr.insert(top, blank);
+        }
+    }
     fn nl(&mut self) { let y = self.cur.y; if y == self.bot { self.scroll_up(1) } else if y + 1 < self.rows { self.goto(self.cur.x, y + 1) } }
     fn ri(&mut self) { let y = self.cur.y; if y == self.top { self.scroll_down(1) } else if y > 0 { self.goto(self.cur.x, y - 1) } }
     /// IL (del false) / DL (del true) inside the region.
     fn il_dl(&mut self, n: usize, del: bool) {
         let y = self.cur.y; if y < self.top || y > self.bot { return }
-        let bot = self.bot; let blank = self.brow();
-        for _ in 0..n.min(bot + 1 - y) { if del { self.scr.remove(y); self.scr.insert(bot, blank.clone()) } else { self.scr.remove(bot); self.scr.insert(y, blank.clone()) } }
+        let bot = self.bot;
+        for _ in 0..n.min(bot + 1 - y) {
+            if del {
+                let Some(gone) = self.scr.remove(y) else { break };
+                let blank = self.reset_row(gone);
+                self.scr.insert(bot, blank);
+            } else {
+                let Some(gone) = self.scr.remove(bot) else { break };
+                let blank = self.reset_row(gone);
+                self.scr.insert(y, blank);
+            }
+        }
         self.goto(0, y)
     }
 
     // ---- erasing ----
     fn fill(&mut self, a: usize, b: usize) { let c = self.bcell(); let y = self.cur.y; for x in a..b.min(self.cols) { self.scr[y][x] = c } }
     fn el(&mut self, mode: u32) { let x = self.cur.x; match mode { 0 => self.fill(x, self.cols), 1 => self.fill(0, x + 1), _ => self.fill(0, self.cols) } }
-    fn clear_rows(&mut self, from: usize, n: usize) { let b = self.brow(); for y in from..(from + n).min(self.rows) { self.scr[y] = b.clone() } }
+    fn clear_rows(&mut self, from: usize, n: usize) { let c = self.bcell(); for y in from..(from + n).min(self.rows) { self.scr[y].fill(c) } }
     fn ed(&mut self, mode: u32) {
         let (x, y) = (self.cur.x, self.cur.y);
         match mode {
@@ -149,7 +186,7 @@ impl Vt {
     // ---- escape sequences ----
     fn save(&mut self) { self.saved = self.cur }
     fn restore(&mut self) { let mut c = self.saved; c.x = c.x.min(self.cols - 1); c.y = c.y.min(self.rows - 1); self.cur = c }
-    fn alt_on(&mut self) { if self.main.is_none() { let blank = vec![vec![Cell::blank(DEF); self.cols]; self.rows]; self.main = Some(std::mem::replace(&mut self.scr, blank)) } }
+    fn alt_on(&mut self) { if self.main.is_none() { let blank = VecDeque::from(vec![vec![Cell::blank(DEF); self.cols]; self.rows]); self.main = Some(std::mem::replace(&mut self.scr, blank)) } }
     fn alt_off(&mut self) { if let Some(m) = self.main.take() { self.scr = m } }
     fn dec(&mut self, n: u32, on: bool) {
         match n {
@@ -257,14 +294,14 @@ impl Vt {
                 0x30..=0x7e => self.esc(i, b),
                 _ => {}
             },
-            Par::C { pv, mut ps, cur, inter } => match b {
-                0x00..=0x1f => self.c0(b, Par::C { pv, ps, cur, inter }),
-                0x20..=0x2f => self.par = Par::C { pv, ps, cur, inter: b },
-                b'0'..=b'9' => self.par = Par::C { pv, ps, cur: ((cur * 10) + (b - b'0') as u32).min(65535), inter },
-                b':' | b';' => { if ps.len() < 32 { ps.push(cur) } self.par = Par::C { pv, ps, cur: 0, inter } }
-                b'<'..=b'?' => self.par = Par::C { pv: b, ps, cur, inter },
-                0x40..=0x7e => { if ps.len() < 32 { ps.push(cur) } self.csi(pv, &ps, inter, b) }
-                _ => self.par = Par::C { pv, ps, cur, inter },
+            Par::C { pv, mut ps, mut len, cur, inter } => match b {
+                0x00..=0x1f => self.c0(b, Par::C { pv, ps, len, cur, inter }),
+                0x20..=0x2f => self.par = Par::C { pv, ps, len, cur, inter: b },
+                b'0'..=b'9' => self.par = Par::C { pv, ps, len, cur: ((cur * 10) + (b - b'0') as u32).min(65535), inter },
+                b':' | b';' => { if (len as usize) < 32 { ps[len as usize] = cur; len += 1; } self.par = Par::C { pv, ps, len, cur: 0, inter } }
+                b'<'..=b'?' => self.par = Par::C { pv: b, ps, len, cur, inter },
+                0x40..=0x7e => { if (len as usize) < 32 { ps[len as usize] = cur; len += 1; } self.csi(pv, &ps[..len as usize], inter, b) }
+                _ => self.par = Par::C { pv, ps, len, cur, inter },
             },
             Par::O { mut acc, esc } => {
                 if esc { if b == b'\\' { self.osc(&acc) } else { self.after_esc(b) } }
@@ -290,7 +327,7 @@ impl Vt {
         match b {
             0x00..=0x1f => self.c0(b, Par::E),
             0x20..=0x2f => self.par = Par::I(b),
-            b'[' => self.par = Par::C { pv: 0, ps: vec![], cur: 0, inter: 0 },
+            b'[' => self.par = Par::C { pv: 0, ps: [0; 32], len: 0, cur: 0, inter: 0 },
             b']' => self.par = Par::O { acc: vec![], esc: false },
             b'P' | b'X' | b'^' | b'_' => self.par = Par::S { esc: false },
             0x30..=0x7e => self.esc(0, b),
@@ -302,14 +339,19 @@ impl Vt {
     pub fn resize(&mut self, cols: usize, rows: usize) {
         let (cols, rows) = (clampc(cols), clampr(rows));
         let k = (self.cur.y + 1).saturating_sub(rows);
-        let refit = |s: Vec<Vec<Cell>>, k: usize| -> Vec<Vec<Cell>> {
-            let mut v: Vec<Vec<Cell>> = s.into_iter().skip(k).map(|mut r| { r.resize(cols, Cell::blank(DEF)); r }).collect(); v.resize(rows, vec![Cell::blank(DEF); cols]); v
+        let refit = |s: VecDeque<Vec<Cell>>| -> VecDeque<Vec<Cell>> {
+            let mut v: VecDeque<Vec<Cell>> = s.into_iter().map(|mut r| { r.resize(cols, Cell::blank(DEF)); r }).collect();
+            v.resize(rows, vec![Cell::blank(DEF); cols]);
+            v
         };
-        let old = std::mem::take(&mut self.scr);
-        let gone: Vec<Vec<Cell>> = old.iter().take(k).cloned().collect();
-        if self.main.is_none() { for r in gone { self.push_sb(r) } }
-        self.scr = refit(old, k);
-        if let Some(m) = self.main.take() { self.main = Some(refit(m, 0)) }
+        let mut old = std::mem::take(&mut self.scr);
+        for _ in 0..k {
+            if let Some(r) = old.pop_front() {
+                if self.main.is_none() { let _ = self.push_sb(r); }
+            }
+        }
+        self.scr = refit(old);
+        if let Some(m) = self.main.take() { self.main = Some(refit(m)) }
         self.cols = cols; self.rows = rows; self.top = 0; self.bot = rows - 1;
         self.cur.y -= k.min(self.cur.y); self.cur.x = self.cur.x.min(cols - 1); self.cur.y = self.cur.y.min(rows - 1);
         self.saved.x = self.saved.x.min(cols - 1); self.saved.y = self.saved.y.min(rows - 1);
