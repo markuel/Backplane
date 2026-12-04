@@ -95,6 +95,17 @@ pub fn default_set(root: &Path) -> Option<PathBuf> {
 
 /// Project-relative set and newest fabrication file modification time in that set.
 pub fn newest_set(root: &Path) -> Option<(PathBuf, std::time::SystemTime)> {
+    const TOPS: [&str; 3] = ["mfg", "gerbers", "gerber"];
+    let stamps: [u128; 3] = std::array::from_fn(|i| crate::plat::fs::change_stamp(&root.join(TOPS[i])));
+    if stamps == [0, 0, 0] { return None }
+    static CACHE: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<PathBuf, (std::time::Instant, [u128; 3], Option<(PathBuf, std::time::SystemTime)>)>>> = std::sync::LazyLock::new(Default::default);
+    const TTL: std::time::Duration = std::time::Duration::from_secs(3);
+    {
+        let g = CACHE.lock().unwrap();
+        if let Some((at, st, res)) = g.get(root) {
+            if at.elapsed() < TTL && *st == stamps { return res.clone() }
+        }
+    }
     let canon_root = crate::plat::fs::canonicalize(root).ok()?;
     let mut best: Option<(std::time::SystemTime, PathBuf)> = None;
     fn walk(d: &Path, depth: u32, canon_root: &Path, best: &mut Option<(std::time::SystemTime, PathBuf)>) {
@@ -109,8 +120,12 @@ pub fn newest_set(root: &Path) -> Option<(PathBuf, std::time::SystemTime)> {
         }
         if let Some(t) = newest { if best.as_ref().map_or(true, |b| t > b.0) { *best = Some((t, cd)) } }
     }
-    for top in ["mfg", "gerbers", "gerber"] { walk(&canon_root.join(top), 3, &canon_root, &mut best) }
-    best.and_then(|(time, cd)| cd.strip_prefix(&canon_root).ok().map(|rel| (rel.to_owned(), time)))
+    for top in TOPS { walk(&canon_root.join(top), 3, &canon_root, &mut best) }
+    let res = best.and_then(|(time, cd)| cd.strip_prefix(&canon_root).ok().map(|rel| (rel.to_owned(), time)));
+    let mut g = CACHE.lock().unwrap();
+    if g.len() > 256 { g.retain(|_, (at, _, _)| at.elapsed() < TTL); }
+    g.insert(root.to_path_buf(), (std::time::Instant::now(), stamps, res.clone()));
+    res
 }
 
 

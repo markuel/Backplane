@@ -66,10 +66,21 @@ pub fn read(root: &Path, rel: &str) -> Result<Vec<u8>, String> {
     if lm.len() as usize > MAX_WRITE { return Err("too large to download here".into()) }
     std::fs::read(&p).map_err(|e| e.to_string())
 }
-/// The first lines of a text file for the preview, bounded.
+/// The first lines of a text file for the preview, bounded without reading the whole file into memory.
 pub fn read_text(root: &Path, rel: &str, max: usize) -> Result<String, String> {
-    let b = read(root, rel)?; let cut = b.len().min(max);
-    Ok(String::from_utf8_lossy(&b[..cut]).into_owned())
+    if !fm::files_safe(rel) || rel.is_empty() { return Err("that path is not in this project".into()) }
+    if read_forbidden(rel) { return Err("that file is never served".into()) }
+    let parent = fm::parent(rel);
+    let d = fm::contained(root, &parent).ok_or_else(|| dir::UNAVAILABLE.to_string())?;
+    let p = d.join(fm::last(rel));
+    let lm = std::fs::symlink_metadata(&p).map_err(|_| "no such file".to_string())?;
+    if !lm.is_file() { return Err("not a regular file".into()) }
+    if lm.len() as usize > MAX_WRITE { return Err("too large to download here".into()) }
+    use std::io::Read;
+    let f = std::fs::File::open(&p).map_err(|e| e.to_string())?;
+    let mut b = Vec::with_capacity((lm.len() as usize).min(max));
+    f.take(max as u64).read_to_end(&mut b).map_err(|e| e.to_string())?;
+    Ok(String::from_utf8_lossy(&b).into_owned())
 }
 
 
@@ -211,6 +222,13 @@ mod tests {
         assert!(read(&b, ".backplane/worktrees/wt1/settings.local.json").is_err());
         assert!(read(&b, ".backplane/worktrees/wt1/.pypirc").is_err());
         assert!(zip_within(".backplane/worktrees/wt1/docs/POWER_TEST.md"));
+        let _ = std::fs::remove_dir_all(&b);
+    }
+    #[test] fn read_text_bounds_read_to_max_bytes() {
+        let b = tmp("bounded");
+        std::fs::write(b.join("big.txt"), "abcdefghij0123456789").unwrap();
+        assert_eq!(read_text(&b, "big.txt", 10).unwrap(), "abcdefghij");
+        assert_eq!(read_text(&b, "big.txt", 100).unwrap(), "abcdefghij0123456789");
         let _ = std::fs::remove_dir_all(&b);
     }
 }

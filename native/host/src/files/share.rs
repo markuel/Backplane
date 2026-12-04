@@ -86,8 +86,23 @@ pub fn browser_roots_of(m: &crate::model::Model, home: &Path) -> Vec<PathBuf> {
     v
 }
 /// A root that would open everything: the filesystem's root or the user's home itself.
-fn too_wide(p: &Path) -> bool {
-    p.parent().is_none() || crate::plat::fs::canonicalize(Path::new(&crate::plat::dirs::home_or_empty())).map_or(false, |h| h == p)
+fn user_home_canon() -> Option<PathBuf> {
+    let h = crate::plat::dirs::home_or_empty();
+    if h.is_empty() { None } else { crate::plat::fs::canonicalize(Path::new(&h)).ok() }
+}
+fn too_wide_with(p: &Path, user_home: Option<&Path>) -> bool {
+    p.parent().is_none() || user_home.map_or(false, |h| h == p)
+}
+fn too_wide(p: &Path) -> bool { too_wide_with(p, user_home_canon().as_deref()) }
+
+fn canon_home_cached(home: &Path) -> PathBuf {
+    static CACHE: LazyLock<RwLock<std::collections::HashMap<PathBuf, PathBuf>>> = LazyLock::new(Default::default);
+    if let Some(c) = CACHE.read().unwrap().get(home) { return c.clone() }
+    let c = crate::plat::fs::canonicalize(home).unwrap_or_else(|_| home.to_path_buf());
+    let mut g = CACHE.write().unwrap();
+    if g.len() > 64 { g.clear(); }
+    g.insert(home.to_path_buf(), c.clone());
+    c
 }
 
 /// A name that is a secret wherever it is.
@@ -182,7 +197,7 @@ pub fn open_real(who: Who, roots: &[PathBuf], home: &Path, real: &Path) -> Resul
 /// project that contains a custom home): decided on the real path itself, not by which roots are listed.
 fn rule(who: Who, roots: &[PathBuf], home: &Path, real: &Path) -> Result<(), &'static str> {
     let real = real.to_path_buf();
-    let home = crate::plat::fs::canonicalize(home).unwrap_or_else(|_| home.to_path_buf());
+    let home = canon_home_cached(home);
     let own: Vec<PathBuf> = if who == Who::Browser { vec![home.join("attachments")] } else { vec![home.join("attachments"), home.join("far-files")] };
     if real.starts_with(&home) && !own.iter().any(|o| real.starts_with(o)) { return Err("that file is not shared") }
     // the deepest root that holds it decides what is "on the way"
@@ -201,7 +216,7 @@ fn rule(who: Who, roots: &[PathBuf], home: &Path, real: &Path) -> Result<(), &'s
 pub fn linkable(text: &str) -> Vec<Value> {
     // the presenter draws often: what a text names is looked at again at most every LOOK
     use std::{collections::HashMap, hash::{Hash, Hasher}, sync::Mutex, time::{Duration, Instant}};
-    const LOOK: Duration = Duration::from_secs(3);
+    const LOOK: Duration = Duration::from_secs(15);
     static SEEN: LazyLock<Mutex<HashMap<u64, (Instant, Vec<Value>)>>> = LazyLock::new(Default::default);
     if !text.contains('/') { return vec![] }
     let key = { let mut h = std::collections::hash_map::DefaultHasher::new(); text.hash(&mut h); h.finish() };
@@ -313,21 +328,105 @@ pub fn candidates(text: &str) -> Vec<String> {
     out
 }
 
-/// Keeps `ROOTS` fresh: at start, and after any batch that adds, moves or removes a project or a thread's worktree.
+/// Whether a committed event can change the allowed file-share roots.
+fn affects_roots(e: &Value) -> bool {
+    match e["$"].as_str() {
+        Some("SettingSet") => e["key"].as_str() == Some("files.share.roots"),
+        Some("WorktreeSet") => true,
+        Some(k) => k.starts_with("Project") || k == "ThreadCreated" || k == "ThreadDeleted",
+        None => false,
+    }
+}
+/// Keeps `ROOTS` fresh: at start, and after any batch that adds, moves or removes a project, worktree, or `files.share.roots`.
 struct Fresh;
 impl crate::api::Observer for Fresh {
     fn committed(&self, hub: &Arc<Hub>, events: &[Value], _first: u32) {
-        if events.iter().any(|e| e["$"].as_str().map_or(false, |k| k.starts_with("Project") || k.starts_with("Thread") || k == "SettingSet" || k == "WorktreeSet")) { refresh_soon(hub) }
+        if events.iter().any(affects_roots) { refresh_soon(hub) }
     }
 }
+static REFRESHING: LazyLock<std::sync::Mutex<std::collections::HashMap<PathBuf, u8>>> = LazyLock::new(Default::default);
 fn refresh_soon(hub: &Arc<Hub>) {
+    let home = hub.cfg.home.clone();
+    {
+        let mut g = REFRESHING.lock().unwrap();
+        let state = g.entry(home.clone()).or_insert(0);
+        if *state != 0 { *state = 2; return }
+        *state = 1;
+    }
     let h = hub.clone();
-    tokio::spawn(async move { refresh(&h).await });
+    tokio::spawn(async move {
+        loop {
+            refresh(&h).await;
+            let mut g = REFRESHING.lock().unwrap();
+            match g.get_mut(&home) {
+                Some(s) if *s == 2 => { *s = 1; }
+                _ => { g.remove(&home); break }
+            }
+        }
+    });
 }
 pub async fn refresh(hub: &Arc<Hub>) {
     let extra = hub.setting("files.share.roots").await.unwrap_or_default();
-    let (all, browser, projects) = { let m = hub.model().await; (roots_of(&m, &hub.cfg.home, &extra), browser_roots_of(&m, &hub.cfg.home), projects_of(&m)) };
-    ROOTS.write().unwrap().insert(hub.cfg.home.clone(), Snap { all, browser, projects });
+    let (proj_raw, wt_raw): (Vec<(String, String)>, Vec<String>) = {
+        let m = hub.model().await;
+        let ps = m.projects.iter().filter(|(_, p)| !p.removed && !p.root.is_empty()).map(|(id, p)| (id.clone(), p.root.clone())).collect();
+        let ws = m.threads.values().filter(|t| !t.deleted && !t.worktree.is_empty()).map(|t| t.worktree.clone()).collect();
+        (ps, ws)
+    };
+    let home = hub.cfg.home.clone();
+    let snap = tokio::task::spawn_blocking(move || build_snap(&proj_raw, &wt_raw, &home, &extra)).await.unwrap_or_default();
+    ROOTS.write().unwrap().insert(hub.cfg.home.clone(), snap);
+}
+fn build_snap(proj_raw: &[(String, String)], wt_raw: &[String], home: &Path, extra: &str) -> Snap {
+    let user_home = user_home_canon();
+    let uh = user_home.as_deref();
+    let mut all: Vec<PathBuf> = vec![];
+    let mut browser: Vec<PathBuf> = vec![];
+    let mut projects: Vec<(String, PathBuf)> = vec![];
+    let mut push_unique = |dst: &mut Vec<PathBuf>, c: &PathBuf| if !dst.contains(c) { dst.push(c.clone()) };
+    for (id, root) in proj_raw {
+        if let Ok(c) = crate::plat::fs::canonicalize(Path::new(root)) {
+            if c.is_dir() && !too_wide_with(&c, uh) {
+                push_unique(&mut all, &c);
+                push_unique(&mut browser, &c);
+                if !id.contains('~') { projects.push((id.clone(), c)); }
+            }
+        }
+    }
+    for wt in wt_raw {
+        if let Ok(c) = crate::plat::fs::canonicalize(Path::new(wt)) {
+            if c.is_dir() && !too_wide_with(&c, uh) {
+                push_unique(&mut all, &c);
+                push_unique(&mut browser, &c);
+            }
+        }
+    }
+    if let Ok(c) = crate::plat::fs::canonicalize(home.join("attachments")) {
+        if c.is_dir() && !too_wide_with(&c, uh) {
+            push_unique(&mut all, &c);
+            push_unique(&mut browser, &c);
+        }
+    }
+    let far = crate::plat::fs::canonicalize(home.join("far-files")).ok();
+    if let Some(c) = &far {
+        if c.is_dir() && !too_wide_with(c, uh) {
+            push_unique(&mut all, c);
+        }
+        browser.retain(|r| !r.starts_with(c));
+    }
+    for line in extra.lines().map(str::trim).filter(|l| !l.is_empty()) {
+        if let Ok(c) = crate::plat::fs::canonicalize(Path::new(line)) {
+            if c.is_dir() && !too_wide_with(&c, uh) {
+                push_unique(&mut all, &c);
+            }
+        }
+    }
+    projects.sort_by(|a, b| {
+        b.1.components().count().cmp(&a.1.components().count())
+            .then_with(|| b.1.as_os_str().len().cmp(&a.1.as_os_str().len()))
+            .then_with(|| a.0.cmp(&b.0))
+    });
+    Snap { all, browser, projects }
 }
 
 // ---- streaming ----

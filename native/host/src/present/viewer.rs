@@ -10,6 +10,18 @@ fn drawing(kind: &str) -> bool { matches!(kind, "board" | "schematic" | "3d" | "
 
 /// Mech's listing (`mech.list`, files/scripts/mech_list.sh): every SolidCraft CAD/3D file under `<root>/mech`, four folders deep, sorted bytewise, at most 400, as paths from the root.
 pub fn mech_parts(root: &str) -> Vec<String> {
+    if root.is_empty() { return vec![] }
+    let mech_dir = std::path::Path::new(root).join("mech");
+    let stamp = crate::plat::fs::change_stamp(&mech_dir);
+    if stamp == 0 { return vec![] }
+    static CACHE: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<String, (std::time::Instant, u128, Vec<String>)>>> = std::sync::LazyLock::new(Default::default);
+    const TTL: std::time::Duration = std::time::Duration::from_secs(3);
+    {
+        let g = CACHE.lock().unwrap();
+        if let Some((at, st, v)) = g.get(root) {
+            if at.elapsed() < TTL && *st == stamp { return v.clone() }
+        }
+    }
     fn walk(base: &std::path::Path, rel: &str, depth: usize, out: &mut Vec<String>) {
         let Ok(rd) = std::fs::read_dir(base) else { return };
         for e in rd.flatten() {
@@ -19,9 +31,12 @@ pub fn mech_parts(root: &str) -> Vec<String> {
             match ft { Ok(t) if t.is_dir() && depth < 3 => walk(&e.path(), &r, depth + 1, out), Ok(t) if t.is_file() => { if is_model(&name) { out.push(r.trim_start_matches('/').to_string()) } }, _ => {} }
         }
     }
-    if root.is_empty() { return vec![] }
-    let mut out = vec![]; walk(&std::path::Path::new(root).join("mech"), "mech", 0, &mut out);
-    out.sort_by(|a, b| a.as_bytes().cmp(b.as_bytes())); out.truncate(400); out
+    let mut out = vec![]; walk(&mech_dir, "mech", 0, &mut out);
+    out.sort_by(|a, b| a.as_bytes().cmp(b.as_bytes())); out.truncate(400);
+    let mut g = CACHE.lock().unwrap();
+    if g.len() > 256 { g.retain(|_, (at, _, _)| at.elapsed() < TTL); }
+    g.insert(root.to_string(), (std::time::Instant::now(), stamp, out.clone()));
+    out
 }
 fn stem(p: &str) -> String { let f = p.rsplit('/').next().unwrap_or(p); f.rsplit_once('.').map_or(f, |x| x.0).to_string() }
 /// Mech.is_asm / Mech.default: the part Mech opens on when none was asked for: an assembly (a name with "assembl" in it or ending "-asm"), else the first.
