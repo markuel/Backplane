@@ -30,12 +30,26 @@ impl super::Screen for Recent {
         // Settings → Devices: a press acts on the registry before the page reads it, so the list it draws is the one after the press (a new link listed,
         // a revoked device gone); opening the page reads it too (the page in the session is still the one before the press)
         let devpage=super::settings::page(&params["session"])=="devices" || (text(params,"action")=="settings-page" && super::settings::canon(text(params,"value"))=="devices");
-        let acted; let params=if devpage && text(params,"action").starts_with("device-") { match super::settings::device_act(text(params,"action"),text(params,"value")) { Some(patch)=>{ let mut c=params.clone(); crate::session::patch::merge(&mut c["session"],&patch); c["action"]=json!(""); c["value"]=json!(""); acted=c; &acted } None=>params } } else { params };
-        let withinfo; let params=if super::settings::is_open(&params["session"]) || shows_thread(params) || shows_swarm_models(params) || setup { let mut c=params.clone(); c["hubInfo"]=_hub.info_now(); c["hubInfo"]["client"]=params["client"].clone(); c["hubInfo"]["modelsProbedHere"]=json!(crate::settings::models::probed_here()); if devpage { if let Some(r)=crate::net::start::routes() { c["hubInfo"]["devices"]=r.devices(); } c["hubInfo"]["shares"]=json!(crate::files::share::listed_now()); } if setup || super::settings::page(&params["session"])=="machines" { if let Some(p)=crate::net::start::peering() { c["hubInfo"]["machines"]=crate::net::machinespage::with_presence(&_hub, p.page_data()); } } withinfo=c; &withinfo } else { let mut c=params.clone(); c["hubInfo"]=json!({"models":crate::settings::models::info(),"modelsProbedHere":crate::settings::models::probed_here()}); withinfo=c; &withinfo };
+        let mut c = params.clone();
+        if devpage && text(&c,"action").starts_with("device-") {
+            if let Some(patch) = super::settings::device_act(text(&c,"action"),text(&c,"value")) {
+                crate::session::patch::merge(&mut c["session"],&patch);
+                c["action"]=json!(""); c["value"]=json!("");
+            }
+        }
+        if super::settings::is_open(&c["session"]) || shows_thread(&c) || shows_swarm_models(&c) || setup {
+            let client = c["client"].clone();
+            c["hubInfo"]=_hub.info_now(); c["hubInfo"]["client"]=client; c["hubInfo"]["modelsProbedHere"]=json!(crate::settings::models::probed_here());
+            if devpage { if let Some(r)=crate::net::start::routes() { c["hubInfo"]["devices"]=r.devices(); } c["hubInfo"]["shares"]=json!(crate::files::share::listed_now()); }
+            if setup || super::settings::page(&c["session"])=="machines" { if let Some(p)=crate::net::start::peering() { c["hubInfo"]["machines"]=crate::net::machinespage::with_presence(&_hub, p.page_data()); } }
+        } else {
+            c["hubInfo"]=json!({"models":crate::settings::models::info(),"modelsProbedHere":crate::settings::models::probed_here()});
+        }
         // a 0.14 import of this hub: its card goes over any page (present/onboard.rs import_overlay)
-        let withmig; let params=match crate::import014::last_published(&_hub.cfg.home) { Some(v) => { let mut c=params.clone(); c["importV014"]=v; withmig=c; &withmig } None => params };
+        if let Some(v) = crate::import014::last_published(&_hub.cfg.home) { c["importV014"]=v; }
+        let params = &c;
         let m=_hub.mirrors();
-        match policies.with_state(|st|m.shown(|far| { let j=join_full(st,far,m); FAR_ORIGINS.with(|o|*o.borrow_mut()=far.iter().flat_map(|(_,f)|f.projects.keys()).map(|id|(id.clone(),m.origin(id))).collect()); SECTION_HUB.with(|h|*h.borrow_mut()=Arc::downgrade(&_hub)); let marks: HashMap<String,Value>=far.iter().map(|(n,_)|(n.clone(),m.mark(n))).collect(); let here=m.here(); recent_unified(st,far,&Unified{ far:&j.far, marks:&marks, here:&here, rows:&j.rows },params) })) { Some(out)=>out,None=>refused("state.booting") }
+        match policies.with_state(|st|m.shown(|far| { let (j, list)=join_full_with(st,far,m); FAR_ORIGINS.with(|o|*o.borrow_mut()=far.iter().flat_map(|(_,f)|f.projects.keys()).map(|id|(id.clone(),m.origin(id))).collect()); SECTION_HUB.with(|h|*h.borrow_mut()=Arc::downgrade(&_hub)); let marks: HashMap<String,Value>=far.iter().map(|(n,_)|(n.clone(),m.mark(n))).collect(); let here=m.here(); recent_unified_with(st,far,&Unified{ far:&j.far, marks:&marks, here:&here, rows:&j.rows },Some(list.as_slice()),params) })) { Some(out)=>out,None=>refused("state.booting") }
     }
 }
 fn mine(p: &Value) -> bool {
@@ -71,8 +85,10 @@ fn bot_rows(st: &State, hub: &str, now: u64, uber: &str, mark: &Value) -> Vec<Va
     let far=!mark.is_null();
     let mut bots: Vec<_>=st.bots_nav.iter().filter(|(id,_)|id.contains('~')==far).collect();
     bots.sort_by(|(ia,a),(ib,b)| (**ib==uber).cmp(&(**ia==uber)).then(a.created.cmp(&b.created)).then(ia.cmp(ib))); // the uberbot leads
+    let mut name_counts: HashMap<String, usize> = HashMap::with_capacity(bots.len());
+    for (_, b) in &bots { *name_counts.entry(b.name.to_ascii_lowercase()).or_insert(0) += 1; }
     bots.iter().map(|(id,b)| {
-        let name=if bots.iter().filter(|(_,other)|other.name.eq_ignore_ascii_case(&b.name)).count()>1 { format!("{} ({})",b.name,crate::net::far::local(id)) }else{b.name.clone()};
+        let name=if name_counts.get(&b.name.to_ascii_lowercase()).copied().unwrap_or(0)>1 { format!("{} ({})",b.name,crate::net::far::local(id)) }else{b.name.clone()};
         let t=st.threads.get(&b.thread);
         let (mood,note)=if crate::state::visible::wants_person(st, &b.thread) { ("wait","needs you") }
             else if t.map_or(false,|t|t.turn==crate::state::Turn::Running) || st.queue.get(&b.thread).map_or(false,|q|!q.is_empty()) {
@@ -93,8 +109,10 @@ fn rooms(st: &State, far: &[(String,&State)], un: &Unified, hub: &str) -> Vec<Va
 fn room_rows(st: &State, hub: &str, mark: &Value, here: &dyn Fn(&str)->bool) -> Vec<Value> {
     let far=!mark.is_null();
     let mut rooms: Vec<_>=st.rooms_nav.iter().filter(|(id,r)|!r.ephemeral && !r.swarm() && !crate::net::far::local(id).starts_with("dm:") && id.contains('~')==far && !here(id)).collect(); rooms.sort_by_key(|(id,_)|*id);
+    let mut name_counts: HashMap<String, usize> = HashMap::with_capacity(rooms.len());
+    for (_, r) in &rooms { *name_counts.entry(r.name.to_ascii_lowercase()).or_insert(0) += 1; }
     rooms.iter().map(|(id,r)| {
-        let name=if rooms.iter().filter(|(_,other)|other.name.eq_ignore_ascii_case(&r.name)).count()>1 { format!("{} · {}",r.name,crate::net::far::local(id)) }else{r.name.clone()};
+        let name=if name_counts.get(&r.name.to_ascii_lowercase()).copied().unwrap_or(0)>1 { format!("{} · {}",r.name,crate::net::far::local(id)) }else{r.name.clone()};
         json!({"id":format!("{hub}|{id}"),"name":name,"members":r.members,"sel":false,"nav":format!("@room:{id}"),"mark":mark,"menu":room_menu(id,!far)})
     }).collect()
 }
@@ -156,15 +174,18 @@ pub fn unified_of(st: &State,far: &[(String,&State)],origin: &dyn Fn(&str)->Stri
     let list=super::merged::merged_projects(st,far,&|_|false,origin,"",&[]);
     super::merged::join_of(&list,&far.iter().map(|(n,_)|n.clone()).collect::<Vec<_>>()).far
 }
-/// The join over this hub's mirrors and the registry: what the sidebar and data/1 draw from.
-pub fn join_full(st: &State,far: &[(String,&State)],m: &crate::mirror::Mirrors) -> super::merged::Join {
+fn join_full_with<'a>(st: &'a State,far: &[(String,&'a State)],m: &crate::mirror::Mirrors) -> (super::merged::Join, Vec<super::merged::MergedProject<'a>>) {
     let reg=crate::net::registry::cached(); let here=m.here();
     let mut list=super::merged::merged_projects_in(st,far,&|n|m.mark(n)["away"]==true,&|id|m.origin(id),&|id|m.rel(id),&here,&reg,&|r|crate::mirror::origin_of_root(r),&|r|crate::mirror::repo_rel_of_root(r));
     for p in list.iter_mut() { crate::mirror::live_chips(m,&mut p.machines) } // (a linked machine whose history has not come yet is on, not off)
     let mut j=super::merged::join_of(&list,&far.iter().map(|(n,_)|n.clone()).collect::<Vec<_>>());
     // a project every machine of which is off: a row of its own, drawn from the registry (`@off:<key>`)
     for p in super::merged::all_off(&list) { let mut r=super::merged::row_json(p); r["off"]=json!({"copies":p.ids.iter().map(|(m,i)|json!({"machine":m,"id":i})).collect::<Vec<_>>(),"threads":p.threads.iter().map(|t|json!({"machine":t.machine,"id":t.id,"title":t.title,"status":t.status,"activity":t.activity,"pinned":t.pinned})).collect::<Vec<_>>()}); r["machineChips"]=r["machines"].take(); j.rows.insert(format!("@off:{}",p.key),r); }
-    j
+    (j, list)
+}
+/// The join over this hub's mirrors and the registry: what the sidebar and data/1 draw from.
+pub fn join_full(st: &State,far: &[(String,&State)],m: &crate::mirror::Mirrors) -> super::merged::Join {
+    join_full_with(st, far, m).0
 }
 /// The machine switcher over the sidebar, when machines are linked: every machine, this one, then each linked one (an away one says so).
 /// `value` is what `side-machine` takes; `on` the one in force.
@@ -356,14 +377,14 @@ fn link_file_of(st: &State,p: &Value,href: &str) -> LinkFile {
 }
 /// `link-file` carried out. Another thread: the target moves to it with its viewer open on the file (as `link-far`); the thread on show:
 /// presented as it is with the viewer's patch and its watch first; a file of no design in no project: the system opens it, as before.
-fn link_file(st: &State,far: &[(String,&State)],un: &Unified,p: &Value,href: &str) -> Option<Value> {
+fn link_file<'a>(st: &'a State,far: &[(String,&'a State)],un: &Unified,merged: Option<&[super::merged::MergedProject<'a>]>,p: &Value,href: &str) -> Option<Value> {
     if !mine(p) { return refused("target.or-native-sidebar") }
     let hub=text(p,"hub").to_string();
     let mut c=p.clone(); c["action"]=json!(""); c["value"]=json!("");
     match link_file_of(st,p,href) {
-        LinkFile::Note(n) => { c["action"]=json!("link-note"); c["value"]=json!(n); recent_unified(st,far,un,&c) }
+        LinkFile::Note(n) => { c["action"]=json!("link-note"); c["value"]=json!(n); recent_unified_with(st,far,un,merged,&c) }
         LinkFile::Os(path) => {
-            let mut v=recent_unified(st,far,un,&c)?; let rid=v["session"]["rid"].as_u64().unwrap_or(0);
+            let mut v=recent_unified_with(st,far,un,merged,&c)?; let rid=v["session"]["rid"].as_u64().unwrap_or(0);
             if let Some(a)=v["cmds"].as_array_mut() { a.push(json!({"type":"send","hub":hub,"text":json!({"id":rid,"m":"file.open","p":{"path":path,"how":"open"}}).to_string()})); }
             v["session"]["rid"]=json!(rid+1); Some(v)
         }
@@ -371,7 +392,7 @@ fn link_file(st: &State,far: &[(String,&State)],un: &Unified,p: &Value,href: &st
             Some(json!({"remoteReady":false,"nextTarget":{"kind":"thread","id":thread},"session":session,"cmds":cmds,"local":p.get("local").cloned().unwrap_or(json!({"local.native.sidebar.pages":"","local.native.sidebar.context":"","local.native.sidebar.key":"","local.native.sidebar.budget":""}))})),
         LinkFile::Open { session, cmds: first, .. } => {
             c["session"]=session;
-            let mut v=recent_unified(st,far,un,&c)?;
+            let mut v=recent_unified_with(st,far,un,merged,&c)?;
             let mut cmds=first; cmds.extend(v["cmds"].as_array().cloned().unwrap_or_default()); v["cmds"]=json!(cmds);
             Some(v)
         }
@@ -420,23 +441,26 @@ fn applied_view(st: &State,hub: &str,thread: &str,session: &mut Value,read_cmds:
 }
 /// `recent_far` with projects shared across machines shown once (`Unified`).
 pub fn recent_unified(st: &State,far: &[(String,&State)],un: &Unified,p: &Value) -> Option<Value> {
-    if text(p,"action")=="proj-go" { match find_go(st,p) { Some(c)=>return recent_unified(st,far,un,&c), None=>{ let mut c=p.clone(); c["action"]=json!("proj-find-q"); c["value"]=json!(""); return recent_unified(st,far,un,&c) } } }
+    recent_unified_with(st, far, un, None, p)
+}
+fn recent_unified_with<'a>(st: &'a State,far: &[(String,&'a State)],un: &Unified,merged: Option<&[super::merged::MergedProject<'a>]>,p: &Value) -> Option<Value> {
+    if text(p,"action")=="proj-go" { match find_go(st,p) { Some(c)=>return recent_unified_with(st,far,un,merged,&c), None=>{ let mut c=p.clone(); c["action"]=json!("proj-find-q"); c["value"]=json!(""); return recent_unified_with(st,far,un,merged,&c) } } }
     // a file clicked in a message or a note (present/filelink.rs): its project's thread and the viewer tab that draws it, never the system's app;
     // a `backplane://file/<scope>/<path>` link is the same
-    if text(p,"action")=="link-file" { let href=text(p,"value").to_string(); return link_file(st,far,un,p,&href) }
+    if text(p,"action")=="link-file" { let href=text(p,"value").to_string(); return link_file(st,far,un,merged,p,&href) }
     if text(p,"action")=="link-open" { if let Some(r)=crate::md::refs::parse(text(p,"value").trim()).filter(|r|r.kind=="file") {
-        let Some(path)=super::filelink::file_ref(st,&r.rest) else { let mut c=p.clone(); c["action"]=json!("link-note"); c["value"]=json!("That file is not on this hub."); return recent_unified(st,far,un,&c) };
-        return link_file(st,far,un,p,&path) } }
+        let Some(path)=super::filelink::file_ref(st,&r.rest) else { let mut c=p.clone(); c["action"]=json!("link-note"); c["value"]=json!("That file is not on this hub."); return recent_unified_with(st,far,un,merged,&c) };
+        return link_file(st,far,un,merged,p,&path) } }
     // `backplane://settings/<page>` (an agent's "Open Settings, CAD" when KiCad or FreeCAD is missing): Settings on that page, as its own button
     // a swarm's Needs you row's buttons (present/swarm_need.rs): "<room>\u{1f}<act>\u{1f}<thread>". Read board opens its page and Answer the member's thread;
     // the rest is the hub's `swarm.act` (resume, raise, retry, move, signin), and a sign-in also opens where it happens: a Claude or Codex account's sign-in
     // (Settings › Agents), another agent's terminal on the member's thread
-    if text(p,"action")=="swarm-need" { if let Some(c)=swarm_need_act(st,p) { let mut cmd=c.1; let mut out=recent_unified(st,far,un,&c.0)?;
+    if text(p,"action")=="swarm-need" { if let Some(c)=swarm_need_act(st,p) { let mut cmd=c.1; let mut out=recent_unified_with(st,far,un,merged,&c.0)?;
         if let Some(q)=cmd.take() { let rid=out["session"]["rid"].as_u64().unwrap_or(0); let hub=text(p,"hub").to_string();
             let send=json!({"type":"send","hub":hub,"text":json!({"id":rid,"m":"swarm.act","p":q}).to_string()});
             if let Some(a)=out["cmds"].as_array_mut() { a.insert(0,send) } else { out["cmds"]=json!([send]) } out["session"]["rid"]=json!(rid+1); }
         return Some(out) } else { return refused("action.swarm-need") } }
-    if text(p,"action")=="link-open" { if let Some(page)=settings_link(text(p,"value")) { let mut c=p.clone(); c["action"]=json!("settings-page"); c["value"]=json!(page); return recent_unified(st,far,un,&c) } }
+    if text(p,"action")=="link-open" { if let Some(page)=settings_link(text(p,"value")) { let mut c=p.clone(); c["action"]=json!("settings-page"); c["value"]=json!(page); return recent_unified_with(st,far,un,merged,&c) } }
     // a link clicked in a message: what it opens is decided here (present/linkopen.rs); a thread on a linked machine moves the target itself
     if text(p,"action")=="link-open" {
         let c=super::linkopen::request(st,far,un.here,p);
@@ -446,7 +470,7 @@ pub fn recent_unified(st: &State,far: &[(String,&State)],un: &Unified,p: &Value)
             session["sel"]=json!(id);
             return Some(json!({"remoteReady":false,"nextTarget":{"kind":"thread","id":id},"session":session,"cmds":[],"local":p.get("local").cloned().unwrap_or(json!({"local.native.sidebar.pages":"","local.native.sidebar.context":"","local.native.sidebar.key":"","local.native.sidebar.budget":""}))}));
         }
-        return recent_unified(st,far,un,&c);
+        return recent_unified_with(st,far,un,merged,&c);
     }
     if !mine(p) { return refused("target.or-native-sidebar") }
     let mut session=p.get("session").filter(|s|s.is_object()).cloned().unwrap_or(json!({}));
@@ -480,8 +504,10 @@ pub fn recent_unified(st: &State,far: &[(String,&State)],un: &Unified,p: &Value)
         return Some(json!({"remoteReady":false,"nextTarget":target,"session":session,"cmds":cmds,"local":p.get("local").cloned().unwrap_or(json!({"local.native.sidebar.pages":"","local.native.sidebar.context":"","local.native.sidebar.key":"","local.native.sidebar.budget":""}))}));
     } }
     // The shared pure dispatcher owns composer/commands/select; this root owns private sidebar paging.
-    let mut adopted=p.clone(); adopted["session"]=session.clone();
-    let dispatched=crate::session::dispatch::dispatch(&crate::session::dispatch::StateFacts(st),&adopted);
+    let dispatched=if action.is_empty() { None } else {
+        let mut adopted=p.clone(); adopted["session"]=session.clone();
+        crate::session::dispatch::dispatch(&crate::session::dispatch::StateFacts(st),&adopted)
+    };
     if let Some(out)=dispatched {
         session=out.session; cmds=[read_cmds.clone(),out.cmds].concat();
         if action=="select" && session["drafts"].is_object() { session["drafts"]["@ppage"]=json!(""); } // a thread opened: the project page it came from shuts
@@ -974,17 +1000,17 @@ pub fn recent_unified(st: &State,far: &[(String,&State)],un: &Unified,p: &Value)
     if !no_provider.is_null() { shown["noProvider"]=no_provider; }
     if !far.is_empty() { shown["machines"]=machine_switch(far,un,&mpick); }
     // the sections (docs/ALWAYS-ON.md section 8): Bub, Needs you, Pinned, Active, groups, Quiet; the project page; Ctrl+K's list
-    { let rows=merged_here(st,far,un); let open=super::sections::opened(&session);
+    { let owned_rows; let rows: &[super::merged::MergedProject<'_>]=match merged { Some(r)=>r, None=>{ owned_rows=merged_here(st,far,un); &owned_rows } }; let open=super::sections::opened(&session);
       let c=super::sections::Ctx{ hub,now:opts.now,query:&query,open:&open,selected:side_sel };
       let bub=shown["bots"].as_array().and_then(|b|b.iter().find(|r|r["uber"]==json!(true))).cloned().unwrap_or(Value::Null);
-      shown["sections"]=super::sections::build(st,&rows,&bub,&c);
+      shown["sections"]=super::sections::build(st,rows,&bub,&c);
       // the sidebar's tabs (Focus, Projects, Crew) and their counts; Crew counts the bots that ask or failed
       let crew_asks=shown["bots"].as_array().map_or(0,|b|b.iter().filter(|r|matches!(r["mood"].as_str(),Some("wait"|"error"))).count() as u64);
       shown["sideTabs"]=super::sections::tabs(&shown["sections"],crew_asks);
-      shown["jump"]=super::sections::jump(st,&rows,&c);
-      shown["groupsTo"]=super::sections::move_targets(st,&rows);
+      shown["jump"]=super::sections::jump(st,rows,&c);
+      shown["groupsTo"]=super::sections::move_targets(st,rows);
       let key=text(&session["drafts"],"@ppage");
-      if !key.is_empty() { shown["projectPage"]=super::sections::page(st,&rows,key,&c,open.contains("page-done"));
+      if !key.is_empty() { shown["projectPage"]=super::sections::page(st,rows,key,&c,open.contains("page-done"));
         // the page's own rail (present/rail.rs `page`): this project's entries and the thread that carries its panes, whatever thread was on show before
         let pid=text(&shown["projectPage"]["project"],"newThread").to_string();
         if let Some(pr)=st.projects.get(&pid).filter(|pr|!pr.removed) { let (rail,host)=page_rail(st,&pid,&pr.root,side_sel,p.get("hubInfo").unwrap_or(&Value::Null)); shown["projectPage"]["hostQuiet"]=json!(super::sections::page_host_quiet(st,&host)); shown["projectPage"]["rail"]=rail; shown["projectPage"]["host"]=json!(host); } } }

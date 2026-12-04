@@ -270,8 +270,9 @@ impl Prompt {
         } else {
             skills::prompt_index(&active, provider, isolated)
         };
+        let active_keys: std::collections::HashSet<(&str, &str)> = active.iter().map(|s| (s.path.as_str(), s.name.as_str())).collect();
         let skills = discovered.iter().filter(|s| s.enabled).map(|s| {
-            let status = if !active.contains(s) { "Skipped" }
+            let status = if !active_keys.contains(&(s.path.as_str(), s.name.as_str())) { "Skipped" }
                 else if skills::native(s, provider, isolated) { "Native" }
                 else if !s.model { "Explicit invocation" }
                 else { "Cross-provider" };

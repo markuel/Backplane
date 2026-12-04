@@ -241,11 +241,15 @@ pub fn give_hits(text: &str, threads: &[(String, String)], projects: &[(String, 
 pub fn refs_in(st: &State, hub: &str, text: &str) -> Vec<Value> {
     let words = sigil_words(text);
     if words.is_empty() { return vec![] }
-    let all: Value = MODELS.get().map(|f| f()).and_then(|s| serde_json::from_str(&s).ok()).unwrap_or(Value::Null);
+    let all: Value = if words.iter().any(|w| w.starts_with('&')) {
+        MODELS.get().map(|f| f()).and_then(|s| serde_json::from_str(&s).ok()).unwrap_or(Value::Null)
+    } else { Value::Null };
     let mut slugs: std::collections::HashMap<String, usize> = Default::default();
-    for t in st.threads.values().filter(|t| !t.deleted) { *slugs.entry(slug(&t.title)).or_default() += 1 }
+    if words.iter().any(|w| w.starts_with('>')) {
+        for t in st.threads.values().filter(|t| !t.deleted) { *slugs.entry(slug(&t.title)).or_default() += 1 }
+    }
     let q = |id: &str| format!("{hub}|{id}");
-    let ms = machines();
+    let ms = if words.iter().any(|w| w.starts_with('~')) { machines() } else { Vec::new() };
     let mut out = vec![];
     let mut on: Option<&MachineRow> = None; // the machine a `~name` before this word names: %project and >thread then mean that machine's
     for w in words {

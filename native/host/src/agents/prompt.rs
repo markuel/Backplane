@@ -210,7 +210,7 @@ pub fn build(e: &PromptEnv) -> String {
     if !e.skills.is_empty() { s += "\n\n"; s += &bundled_skills(&e.skills) }
     if !e.keys.is_empty() { s += "\n\n"; s += &e.keys }
     if !e.machines.is_empty() { s += "\n\n"; s += &e.machines }
-    if has_kicad && e.kicad.status == "ok" && e.kicad_ipc {
+    if has_kicad && (kicad_board || kicad_schematic) && e.kicad.status == "ok" && e.kicad_ipc {
         let runtime = crate::files::kicad::ipc::read_runtime(std::path::Path::new(&e.kicad.cli));
         if kicad_board && crate::plan::plans(&e.kicad.status, &e.kicad.version, &runtime.caps) {
             s += "\n\n";

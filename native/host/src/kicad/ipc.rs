@@ -1232,15 +1232,39 @@ pub fn manifest_of(root: &str) -> Value {
     let text = std::fs::read_to_string(format!("{root}/manifest.json")).or_else(|_| std::fs::read_to_string(format!("{root}/Contents/Resources/manifest.json"))).unwrap_or_default();
     serde_json::from_str(&text).unwrap_or(Value::Null)
 }
+fn manifest_file_stamp(root: &str) -> (PathBuf, Option<(u128, u64)>) {
+    let stamp_of = |p: &Path| -> Option<(u128, u64)> {
+        let m = std::fs::metadata(p).ok()?;
+        let t = m.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_nanos()).unwrap_or(0);
+        Some((t, m.len()))
+    };
+    let p1 = PathBuf::from(format!("{root}/manifest.json"));
+    if let Some(s) = stamp_of(&p1) { return (p1, Some(s)) }
+    let p2 = PathBuf::from(format!("{root}/Contents/Resources/manifest.json"));
+    let s2 = stamp_of(&p2);
+    (p2, s2)
+}
+
 /// Rt.manifest + KH.status from the runtime's manifest.json (no version probe: `runs` is taken as true when a manifest is read).
 pub fn read_runtime(cli: &Path) -> Env {
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<HashMap<(PathBuf, PathBuf, Option<(u128, u64)>), Env>>> = std::sync::OnceLock::new();
     let root = cli.parent().and_then(|b| b.parent()).map(|r| r.to_string_lossy().to_string()).unwrap_or_default();
+    let (mpath, stamp) = manifest_file_stamp(&root);
+    let key = (cli.to_path_buf(), mpath, stamp);
+    let cache = CACHE.get_or_init(Default::default);
+    if let Some(env) = cache.lock().unwrap().get(&key) {
+        return env.clone();
+    }
     let m = manifest_of(&root);
     let version = m["version"].as_str().unwrap_or("").to_string(); let api = m["apiVersion"].as_u64().unwrap_or(0);
     let fork = version.contains("-bp.");
     let caps: Vec<String> = m["capabilities"].as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default();
     let status = ks::status(true, true, fork, &version, api).to_string();
-    Env { cli: cli.to_string_lossy().into(), root, caps: ks::caps_safe(&caps, api), version, api, status, why: String::new() }
+    let env = Env { cli: cli.to_string_lossy().into(), root, caps: ks::caps_safe(&caps, api), version, api, status, why: String::new() };
+    let mut g = cache.lock().unwrap();
+    if g.len() >= 32 { g.clear(); }
+    g.insert(key, env.clone());
+    env
 }
 
 // What the hub asks ---------------------------------------------------------------------------------------------------------

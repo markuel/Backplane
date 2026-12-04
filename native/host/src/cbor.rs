@@ -23,19 +23,20 @@ fn head(out: &mut Vec<u8>, major: u8, n: u32) {
 }
 fn text(out: &mut Vec<u8>, s: &str) { head(out, 3, s.len() as u32); out.extend(s.as_bytes()) }
 
-// digits only, 1..10 of them, no leading zero (unless exactly "0"), below 2^32
-fn small(digits: &str) -> Option<u32> {
-    if digits.is_empty() || digits.len() > 10 || !digits.bytes().all(|b| b.is_ascii_digit()) { return None }
-    if digits.len() > 1 && digits.starts_with('0') { return None }
-    let v: u64 = digits.parse().ok()?;
-    u32::try_from(v).ok()
-}
-fn number(out: &mut Vec<u8>, raw: &str) {
-    if let Some(v) = small(raw) { head(out, 0, v); return }
-    if let Some(d) = raw.strip_prefix('-') {
-        if let Some(v) = small(d).filter(|v| *v > 0) { head(out, 1, v - 1); return }
+fn number(out: &mut Vec<u8>, n: &Number) {
+    if let Some(u) = n.as_u64() {
+        if u <= u32::MAX as u64 {
+            head(out, 0, u as u32);
+            return;
+        }
+    } else if let Some(i) = n.as_i64() {
+        if i < 0 && i >= -(u32::MAX as i64) {
+            head(out, 1, (-i - 1) as u32);
+            return;
+        }
     }
-    out.push(199); text(out, raw)
+    out.push(199);
+    text(out, n.as_str());
 }
 
 pub fn encode(value: &Value) -> Vec<u8> {
@@ -44,7 +45,7 @@ pub fn encode(value: &Value) -> Vec<u8> {
         match v {
             Value::Null => out.push(246),
             Value::Bool(b) => out.push(if *b { 245 } else { 244 }),
-            Value::Number(n) => number(out, &n.to_string()),
+            Value::Number(n) => number(out, n),
             Value::String(s) => match words.get(s.as_str()) { Some(i) => { out.push(198); head(out, 0, *i) } None => text(out, s) },
             Value::Array(xs) => { head(out, 4, xs.len() as u32); for x in xs { go(x, out, keys, words) } }
             Value::Object(o) => {
@@ -84,8 +85,8 @@ pub fn decode(bytes: &[u8]) -> Result<Value> {
             Ok(match major {
                 0 => Value::from(n as u64), 1 => Value::from(-1 - (n as i64)),
                 3 => { let end = self.at.checked_add(n).ok_or_else(|| anyhow::anyhow!("length"))?; let t = std::str::from_utf8(self.b.get(self.at..end).ok_or_else(|| anyhow::anyhow!("truncated text"))?)?; self.at = end; Value::String(t.to_string()) }
-                4 => { let mut a = Vec::new(); for _ in 0..n { a.push(self.item(depth + 1)?) } Value::Array(a) }
-                5 => { let mut o = Map::new(); for _ in 0..n {
+                4 => { let mut a = Vec::with_capacity(n.min(1024)); for _ in 0..n { a.push(self.item(depth + 1)?) } Value::Array(a) }
+                5 => { let mut o = Map::with_capacity(n.min(1024)); for _ in 0..n {
                     let k = match self.item(depth + 1)? { Value::String(s) => s, Value::Number(i) => KEYS.get(i.as_u64().ok_or_else(|| anyhow::anyhow!("bad key"))? as usize).ok_or_else(|| anyhow::anyhow!("unknown key"))?.to_string(), _ => bail!("bad key") };
                     let v = self.item(depth + 1)?; o.insert(k, v) ; } Value::Object(o) }
                 _ => bail!("unsupported major type"),

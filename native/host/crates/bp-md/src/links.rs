@@ -2,6 +2,15 @@
 //! keeps its scan buffers reversed; here they are forward `Vec<char>`, so every "append to the reversed text"
 //! reads as a push and `reverse` calls disappear. Each function names def it ports.
 use super::refs::{self, Ref};
+use std::collections::HashMap;
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
+
+const LINK_CACHE_TTL: Duration = Duration::from_secs(3);
+const LINK_CACHE_MAX: usize = 2048;
+
+static FIND_NAMED_CACHE: OnceLock<Mutex<HashMap<(String, String), (Instant, Option<String>)>>> = OnceLock::new();
+static REL_FILE_CACHE: OnceLock<Mutex<HashMap<(String, String), (Instant, bool)>>> = OnceLock::new();
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Piece { Text(String), Link(String, String), Ref(String, String, bool), Img(String, String) }
@@ -150,10 +159,7 @@ pub fn is_abs_or_share_href(href: &str) -> bool {
     (b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && matches!(b[2], b'/' | b'\\')) || p.starts_with("\\\\")
 }
 
-/// A design file named alone (`main.kicad_sch`, no folder) that is not at the root: the first of that name below it (breadth first, four levels,
-/// hidden folders and build trees skipped), as an absolute path. Agents name a board by its file name; it lives in `boards/<name>/`.
-pub fn find_named(root: &str, name: &str) -> Option<String> {
-    if root.is_empty() || name.is_empty() || name.contains('/') || design_kind(name).is_empty() { return None }
+fn find_named_uncached(root: &str, name: &str) -> Option<String> {
     let mut level = vec![std::path::PathBuf::from(root)];
     for _ in 0..5 {
         let mut next = vec![];
@@ -171,6 +177,47 @@ pub fn find_named(root: &str, name: &str) -> Option<String> {
         level = next;
     }
     None
+}
+
+/// A design file named alone (`main.kicad_sch`, no folder) that is not at the root: the first of that name below it (breadth first, four levels,
+/// hidden folders and build trees skipped), as an absolute path. Agents name a board by its file name; it lives in `boards/<name>/`.
+pub fn find_named(root: &str, name: &str) -> Option<String> {
+    if root.is_empty() || name.is_empty() || name.contains('/') || design_kind(name).is_empty() { return None }
+    let key = (root.to_string(), name.to_string());
+    let now = Instant::now();
+    let cache = FIND_NAMED_CACHE.get_or_init(Default::default);
+    if let Some((at, res)) = cache.lock().unwrap().get(&key) {
+        if now.duration_since(*at) < LINK_CACHE_TTL {
+            return res.clone();
+        }
+    }
+    let res = find_named_uncached(root, name);
+    let mut g = cache.lock().unwrap();
+    if g.len() >= LINK_CACHE_MAX {
+        g.retain(|_, (t, _)| now.duration_since(*t) < LINK_CACHE_TTL);
+        if g.len() >= LINK_CACHE_MAX { g.clear(); }
+    }
+    g.insert(key, (now, res.clone()));
+    res
+}
+
+fn rel_file_exists_cached(root: &str, rel: &str) -> bool {
+    let key = (root.to_string(), rel.to_string());
+    let now = Instant::now();
+    let cache = REL_FILE_CACHE.get_or_init(Default::default);
+    if let Some((at, ok)) = cache.lock().unwrap().get(&key) {
+        if now.duration_since(*at) < LINK_CACHE_TTL {
+            return *ok;
+        }
+    }
+    let ok = std::path::Path::new(root).join(rel).is_file();
+    let mut g = cache.lock().unwrap();
+    if g.len() >= LINK_CACHE_MAX {
+        g.retain(|_, (t, _)| now.duration_since(*t) < LINK_CACHE_TTL);
+        if g.len() >= LINK_CACHE_MAX { g.clear(); }
+    }
+    g.insert(key, (now, ok));
+    ok
 }
 
 /// Whether a relative link `href` resolves to an existing file inside one of `roots` (a project or its worktree).
@@ -194,7 +241,7 @@ pub fn rel_exists_in_roots(roots: &[&str], href: &str) -> bool {
         && !(cfg!(windows) && rel.contains(':'));
     if !safe_rel { return false }
     for r in roots {
-        if !r.is_empty() && std::path::Path::new(r).join(rel).is_file() { return true }
+        if !r.is_empty() && rel_file_exists_cached(r, rel) { return true }
     }
     if !rel.contains('/') && !design_kind(rel).is_empty() {
         for r in roots {
