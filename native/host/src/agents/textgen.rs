@@ -65,6 +65,11 @@ pub fn failure(out: &str) -> String {
 }
 /// A failure that is a usage limit (the login is skipped for an hour), not a passing error.
 pub fn is_limit(why: &str) -> bool { let l = why.to_lowercase(); l.contains("limit") || l.contains("(429)") }
+/// A failure that is an expired or missing sign-in (the login is backed off briefly instead of spawning the CLI on every turn).
+pub fn is_auth(why: &str) -> bool {
+    let l = why.to_lowercase();
+    l.contains("failed to authenticate") || l.contains("oauth session expired") || l.contains("not logged in") || l.contains("unauthorized") || l.contains("(401)")
+}
 fn login_key(id: &str, epoch: u64) -> String { format!("{id}:{epoch}") }
 /// Logins a one-shot found out (key `id:epoch`, "" the default login) and until when; in memory only: a restart tries them again.
 fn limited_logins() -> &'static std::sync::Mutex<std::collections::HashMap<String, u64>> { static M: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<String, u64>>> = std::sync::OnceLock::new(); M.get_or_init(Default::default) }
@@ -178,7 +183,14 @@ impl Agents {
             };
             match self.shot_r("claude", model, system, input, &via).await {
                 Ok(a) => return Some(a),
-                Err(e) => { eprintln!("{who}: {name} gave nothing: {e}"); if is_limit(&e) { limited_logins().lock().unwrap().insert(login_key(&id, epoch), now + 3600); } }
+                Err(e) => {
+                    eprintln!("{who}: {name} gave nothing: {e}");
+                    if is_limit(&e) {
+                        limited_logins().lock().unwrap().insert(login_key(&id, epoch), now + 3600);
+                    } else if is_auth(&e) {
+                        limited_logins().lock().unwrap().insert(login_key(&id, epoch), now + 600);
+                    }
+                }
             }
         }
         None
