@@ -4,6 +4,7 @@
 use super::plot::{Chunk, Frame, View};
 use crate::{hub::Command, theme, Backplane};
 use gpui::{prelude::*, *};
+use lyon::tessellation::{LineCap, LineJoin};
 use crate::mouse::{Action, Scroll};
 
 #[derive(Default)]
@@ -46,6 +47,8 @@ pub struct PlotView {
     pub flat: Option<(Vec<(usize, u32)>, std::rc::Rc<Vec<(std::sync::Arc<Vec<Path<Pixels>>>, Hsla)>>)>,
     /// What the probe lights, tessellated for that exact camera and those lit pieces (a hash of `lit`), and the chunk membership of the order it was lit under.
     pub lit_tess: Option<(TessKey, u64, u64, std::rc::Rc<Vec<(Path<Pixels>, Hsla)>>)>,
+    /// Tessellated routing plan overlay cached per `(plan_arc, TessKey)` so panning/repaints skip JSON cloning and re-tessellation.
+    pub plan_tess: Option<(std::sync::Arc<serde_json::Value>, TessKey, std::rc::Rc<Vec<(Path<Pixels>, Hsla)>>)>,
     /// The search field while the Mech part picker is open.
     pub part_search: Option<Entity<super::composer::Composer>>,
     /// The Boards menu (viewers::boards), held on the Board/Schematic page's camera for every page that shows it.
@@ -198,30 +201,52 @@ fn chunk_paths(c: &Chunk, v: &View, o: Point<Pixels>, w: f32, h: f32, pad: f32, 
         let width = (c.caps[4] * 2. * v.scale).max(1.0);
         let rpx = width / 2.;
         // a dot (a round pad, a via, a hole) is a zero-length capsule: a butt-capped stroke of no length draws nothing, so it is a filled circle;
-        // a stroke wide enough to see gets round ends the same way
+        // a stroke wide enough to see uses StrokeTessellator round caps/joins on stitched polylines instead of emitting 2 circles per segment into FillTessellator
         let round_ends = width >= 3.0;
         let n = ((6. + rpx * 2.) as usize).clamp(8, 32);
+        let mut unit_circle = [(0.0f32, 0.0f32); 32];
+        for (k, slot) in unit_circle.iter_mut().take(n).enumerate() {
+            let angle = std::f32::consts::TAU * k as f32 / n as f32;
+            *slot = (rpx * angle.cos(), rpx * angle.sin());
+        }
         let circle = |pb: &mut PathBuilder, x: f32, y: f32| {
-            for k in 0..n { let t = std::f32::consts::TAU * k as f32 / n as f32; let q = point(o.x + px(x + rpx * t.cos()), o.y + px(y + rpx * t.sin())); if k == 0 { pb.move_to(q) } else { pb.line_to(q) } }
+            for (k, &(dx, dy)) in unit_circle[..n].iter().enumerate() {
+                let q = point(o.x + px(x + dx), o.y + px(y + dy));
+                if k == 0 { pb.move_to(q) } else { pb.line_to(q) }
+            }
             pb.close();
         };
-        let mut pb = PathBuilder::stroke(px(width)); let mut any = false;
+        let mut pb = if round_ends {
+            PathBuilder::stroke(px(width)).with_style(PathStyle::Stroke(
+                gpui::StrokeOptions::default()
+                    .with_line_width(width)
+                    .with_line_cap(LineCap::Round)
+                    .with_line_join(LineJoin::Round),
+            ))
+        } else {
+            PathBuilder::stroke(px(width))
+        };
+        let mut any = false;
         let mut dots = PathBuilder::fill(); let mut any_dot = false;
         let margin = 50. + rpx + pad;
         let near = |x: f32, y: f32| x >= -margin && x <= w + margin && y >= -margin && y <= h + margin;
         // where the last piece ended (plot units) and the pixel last drawn to: a polyline's pieces follow one another (plot.rs `path`)
         let mut last: Option<((f32, f32), (f32, f32))> = None;
+        // current stroke pen in canvas pixels so contiguous polyline segments stitch via line_to
+        let mut pen: Option<(f32, f32)> = None;
         for s in c.caps.chunks_exact(5) {
             let (a, b) = (v.to_px(s[0], s[1], w, h), v.to_px(s[2], s[3], w, h));
-            if s[0] == s[2] && s[1] == s[3] { last = None; if near(a.0, a.1) { circle(&mut dots, a.0, a.1); any_dot = true; } else { culled = true; } continue; }
+            if s[0] == s[2] && s[1] == s[3] { last = None; pen = None; if near(a.0, a.1) { circle(&mut dots, a.0, a.1); any_dot = true; } else { culled = true; } continue; }
             // (a piece of a polyline that ends within `FINE` of the pixel last drawn to adds nothing at this zoom: an arc's or a letter's many short pieces)
             let Some(a) = step(last, (s[0], s[1]), a, b) else { last = last.map(|l| ((s[2], s[3]), l.1)); continue };
             last = Some(((s[2], s[3]), b));
-            if !crosses(a, b, w, h, margin) { culled = true; continue; }
-            pb.move_to(point(o.x + px(a.0), o.y + px(a.1)));
+            if !crosses(a, b, w, h, margin) { culled = true; pen = None; continue; }
+            if pen != Some(a) {
+                pb.move_to(point(o.x + px(a.0), o.y + px(a.1)));
+            }
             pb.line_to(point(o.x + px(b.0), o.y + px(b.1)));
+            pen = Some(b);
             any = true;
-            if round_ends { circle(&mut dots, a.0, a.1); circle(&mut dots, b.0, b.1); any_dot = true; }
         }
         lap(0, &mut sp);
         if any { if let Ok(path) = pb.build() { lap(1, &mut sp); out.push(path); } }
@@ -375,18 +400,19 @@ pub fn plan_alpha(state: &str) -> (u32, u32, bool) {
 }
 /// Whether the plan is drawn over the board: only while the Plan panel is the one open beside it (closing the panel takes it away).
 pub fn plan_shown(mgmt_state: &serde_json::Value) -> bool { mgmt_state["open"] == "plan" }
-/// The plan over the board: plane regions as filled outlines, corridors as bands along their path at their width (millimetres, board
-/// coordinates: the plot's micrometres), each in its group's colour, its look by state; vias as small diamonds.
-fn paint_plan(window: &mut Window, d: &serde_json::Value, v: &View, o: Point<Pixels>, w: f32, h: f32) {
+/// Tessellate the routing plan overlay over the board: plane regions as filled outlines, corridors as bands along their path at their width
+/// (millimetres, board coordinates: the plot's micrometres), each in its group's colour, its look by state; vias as small diamonds.
+fn plan_paths(d: &serde_json::Value, v: &View, o: Point<Pixels>, w: f32, h: f32) -> Vec<(Path<Pixels>, Hsla)> {
+    let mut out = Vec::new();
     let at = |p: &serde_json::Value| { let (x, y) = (p[0].as_f64().unwrap_or(0.) as f32 * 1000., p[1].as_f64().unwrap_or(0.) as f32 * 1000.); let q = v.to_px(x, y, w, h); point(o.x + px(q.0), o.y + px(q.1)) };
     let colour = |c: &serde_json::Value, a: u32| -> Hsla { let n = u32::from_str_radix(c.as_str().unwrap_or("#8a8a8a").trim_start_matches('#'), 16).unwrap_or(0x8a8a8a); rgba((n << 8) | a).into() };
     for r in d["regions"].as_array().into_iter().flatten() {
         let pts: Vec<&serde_json::Value> = r["outline"].as_array().into_iter().flatten().collect(); if pts.len() < 3 { continue }
         let (fa, oa, bad) = plan_alpha(r["state"].as_str().unwrap_or(""));
         let mut f = PathBuilder::fill(); for (i, p) in pts.iter().enumerate() { if i == 0 { f.move_to(at(p)) } else { f.line_to(at(p)) } } f.close();
-        if let Ok(p) = f.build() { window.paint_path(p, colour(&r["color"], fa)) }
+        if let Ok(p) = f.build() { out.push((p, colour(&r["color"], fa))); }
         let mut s = PathBuilder::stroke(px(if bad { 2.0 } else { 1.0 })); for (i, p) in pts.iter().chain(pts.first()).enumerate() { if i == 0 { s.move_to(at(p)) } else { s.line_to(at(p)) } }
-        if let Ok(p) = s.build() { window.paint_path(p, if bad { rgb(0xe05252).into() } else { colour(&r["color"], oa) }) }
+        if let Ok(p) = s.build() { out.push((p, if bad { rgb(0xe05252).into() } else { colour(&r["color"], oa) })); }
     }
     for b in d["bands"].as_array().into_iter().flatten() {
         let pts: Vec<&serde_json::Value> = b["path"].as_array().into_iter().flatten().collect(); if pts.len() < 2 { continue }
@@ -394,14 +420,15 @@ fn paint_plan(window: &mut Window, d: &serde_json::Value, v: &View, o: Point<Pix
         let wpx = (b["width"].as_f64().unwrap_or(1.0) as f32 * 1000. * v.scale).max(2.0);
         let line = |width: f32| { let mut s = PathBuilder::stroke(px(width)); for (i, p) in pts.iter().enumerate() { if i == 0 { s.move_to(at(p)) } else { s.line_to(at(p)) } } s.build().ok() };
         // the band's edge first (a little wider), then its body over it: a band with an outline, as the editor draws it
-        if let Some(p) = line(wpx + 2.0) { window.paint_path(p, if bad { rgb(0xe05252).into() } else { colour(&b["color"], oa) }) }
-        if let Some(p) = line(wpx) { window.paint_path(p, colour(&b["color"], fa)) }
+        if let Some(p) = line(wpx + 2.0) { out.push((p, if bad { rgb(0xe05252).into() } else { colour(&b["color"], oa) })); }
+        if let Some(p) = line(wpx) { out.push((p, colour(&b["color"], fa))); }
         for via in b["vias"].as_array().into_iter().flatten() {
             let c = at(via); let r = 4.0;
             let mut s = PathBuilder::fill(); s.move_to(point(c.x, c.y - px(r))); s.line_to(point(c.x + px(r), c.y)); s.line_to(point(c.x, c.y + px(r))); s.line_to(point(c.x - px(r), c.y)); s.close();
-            if let Ok(p) = s.build() { window.paint_path(p, colour(&b["color"], 0xff)) }
+            if let Ok(p) = s.build() { out.push((p, colour(&b["color"], 0xff))); }
         }
     }
+    out
 }
 
 /// The tapped piece over everything: a stroke in a bright colour, a fill or a dot outlined in it.
@@ -442,76 +469,144 @@ pub fn canvas_el(cx: &mut Context<Backplane>, slot: usize, focus: Option<FocusHa
     let (dim, edge): (Hsla, Hsla) = ({ let mut d = c("view"); d.a = PROBE_DIM; d.into() }, { let mut e = c("text"); e.a = 0.77; e.into() });
     let el = canvas(|b, _, _| b, move |_, b, window, cx| {
         let (w, h) = (f32::from(b.size.width), f32::from(b.size.height));
-        this.update(cx, |app, _| { app.screens.pv(slot).bounds = Some(b); });
-        let Some(v) = view else { return };
-        let measure = this.update(cx, |app, _| { let pv = app.screens.pv(slot); if crate::art::rects_on() { pv.presented += 1; } pv.measure });
-        let t0 = measure.then(std::time::Instant::now); let mut sp = [0f32; 3];
-        let (lit, probe) = this.update(cx, |app, _| { let pv = app.screens.pv(slot); (pv.picked.clone(), pv.lit.clone()) });
-        // the paths kept from an earlier paint are drawn again, moved by what the camera moved since (a drag tessellates nothing here);
-        // none that fit (the first paint, a zoom, another plot or size): the canvas alone is tessellated now, as little as shows it, and
-        // the plot around it off this thread, for the paints that follow
+        let Some(v) = view else {
+            this.update(cx, |app, _| { app.screens.pv(slot).bounds = Some(b); });
+            return;
+        };
         // The geometry kept from an earlier paint serves this one if the chunks, zoom and canvas are the same (a layer toggle, a dim or a
         // drag re-composite or move it, and tessellate nothing); none that fit (the first paint, a zoom, another plot or size): the canvas
         // alone is tessellated now, as little as shows it, and the plot around it off this thread, for the paints that follow.
         let key = TessKey::of(&chunks, &v, b, 0.0);
         let exact = key.clone(); // this very camera: what the probe's light is kept for
         let order_sig: Vec<(usize, u32)> = order.iter().map(|&(i, f)| (i, f.to_bits())).collect();
-        let (flat, moved) = match this.update(cx, |app, _| {
-            let pv = app.screens.pv(slot);
-            let geo = pv.tess.as_ref()?;
-            let d = geo.key.moved(&key)?;
-            let sig = order_sig.clone();
-            let cached = match pv.flat.as_ref() { Some((s, l)) if *s == sig => Some(l.clone()), _ => None };
-            let list = match cached {
-                Some(l) => l,
-                None => { let list = std::rc::Rc::new(composite(geo, &order)); pv.flat = Some((sig, list.clone())); list }
+        let is_board = fkey.starts_with("0|");
+        // Coalesce state reads and cache lookups into a single entity update per paint.
+        let (measure, lit, probe, geo_hit, kept, probe_meta, plan_arc, plan_cached, has_plot_click) = this.update(cx, |app, _| {
+            let plan_arc = if is_board && plan_shown(app.screens.mgmt.peek_ref()) {
+                let p = app.screens.mgmt.data_arc("plan");
+                (!p["draw"].is_null()).then_some(p)
+            } else {
+                None
             };
-            Some((list, d, geo.key.pad))
-        }) {
-            Some((flat, d, pad)) => { if d.0.abs().max(d.1.abs()) > pad * 0.5 || pad == 0.0 { tess_ahead(&this, cx, slot, &chunks, v, b); } (flat, d) }
+            let has_plot_click = app.screens.plot_click.as_ref().map_or(false, |c| c.1 != fkey);
+            let pv = app.screens.pv(slot);
+            pv.bounds = Some(b);
+            if crate::art::rects_on() { pv.presented += 1; }
+            let measure = pv.measure;
+            let lit = pv.picked.clone();
+            let probe = pv.lit.clone();
+            let geo_hit = pv.tess.as_ref().and_then(|geo| {
+                let d = geo.key.moved(&key)?;
+                let list = match pv.flat.as_ref() {
+                    Some((s, l)) if *s == order_sig => l.clone(),
+                    _ => { let list = std::rc::Rc::new(composite(geo, &order)); pv.flat = Some((order_sig.clone(), list.clone())); list }
+                };
+                Some((list, d, geo.key.pad))
+            });
+            let kept = if geo_hit.is_none() { pv.tess.take() } else { None };
+            let probe_meta = if !probe.is_empty() {
+                use std::hash::{Hash, Hasher};
+                let stamp = { let mut hs = std::collections::hash_map::DefaultHasher::new(); probe.hash(&mut hs); hs.finish() };
+                // (the lit pieces are of the chunks the order shows: a layer hidden since they were made lights them no more)
+                let lit_sig = { let mut hs = std::collections::hash_map::DefaultHasher::new(); order.iter().for_each(|&(i, _)| i.hash(&mut hs)); hs.finish() };
+                let cached = pv.lit_tess.as_ref().filter(|t| t.0 == exact && t.1 == stamp && t.2 == lit_sig).map(|t| t.3.clone());
+                Some((stamp, lit_sig, cached))
+            } else {
+                None
+            };
+            let plan_cached = plan_arc.as_ref().and_then(|pa| {
+                pv.plan_tess.as_ref().and_then(|(cached_arc, cached_key, paths)| {
+                    if std::sync::Arc::ptr_eq(cached_arc, pa) {
+                        cached_key.shifted(&exact).map(|d| (paths.clone(), d))
+                    } else {
+                        None
+                    }
+                })
+            });
+            (measure, lit, probe, geo_hit, kept, probe_meta, plan_arc, plan_cached, has_plot_click)
+        });
+        let t0 = measure.then(std::time::Instant::now); let mut sp = [0f32; 3];
+        let mut new_geo: Option<(Geo, std::rc::Rc<Vec<(std::sync::Arc<Vec<Path<Pixels>>>, Hsla)>>)> = None;
+        let mut need_tess_ahead = false;
+        let (flat, moved) = match geo_hit {
+            Some((flat, d, pad)) => {
+                if d.0.abs().max(d.1.abs()) > pad * 0.5 || pad == 0.0 { need_tess_ahead = true; }
+                (flat, d)
+            }
             None => {
                 // the plot on show is kept chunk by chunk: a re-plot (a save while it is watched) makes only the chunks it changed, and the
                 // paints that follow move the whole plot by the one offset that takes its kept paths to where this camera wants them
-                let kept = this.update(cx, |app, _| app.screens.pv(slot).tess.take());
                 let (mut geo, _made) = Geo::renew(kept.as_ref(), &chunks, &v, b.origin, w, h, 0.0, measure.then_some(&mut sp));
                 // (the whole plot is on the canvas: this geometry serves wherever the camera goes, and none is made ahead)
                 let was_culled = geo.culled;
                 if !was_culled { geo.key.pad = f32::INFINITY; }
                 let now = geo.key.shifted(&key).unwrap_or((0.0, 0.0));
-                let flat = { let f = std::rc::Rc::new(composite(&geo, &order)); this.update(cx, |app, _| { let pv = app.screens.pv(slot); pv.tess = Some(geo); pv.flat = Some((order_sig.clone(), f.clone())); f }) };
-                if was_culled { tess_ahead(&this, cx, slot, &chunks, v, b); }
-                (flat, now)
+                let f = std::rc::Rc::new(composite(&geo, &order));
+                new_geo = Some((geo, f.clone()));
+                need_tess_ahead = was_culled;
+                (f, now)
             }
+        };
+        let mut new_lit_tess: Option<(TessKey, u64, u64, std::rc::Rc<Vec<(Path<Pixels>, Hsla)>>)> = None;
+        let lp = probe_meta.map(|(stamp, lit_sig, cached)| match cached {
+            Some(p) => p,
+            None => {
+                let p = std::rc::Rc::new(lit_paths(&chunks, &order, &probe, &v, b.origin, w, h, edge));
+                new_lit_tess = Some((exact.clone(), stamp, lit_sig, p.clone()));
+                p
+            }
+        });
+        let mut new_plan_tess: Option<(std::sync::Arc<serde_json::Value>, TessKey, std::rc::Rc<Vec<(Path<Pixels>, Hsla)>>)> = None;
+        let plan_draw = match (plan_arc, plan_cached) {
+            (_, Some(cached)) => Some(cached),
+            (Some(pa), None) => {
+                let p = std::rc::Rc::new(plan_paths(&pa["draw"], &v, b.origin, w, h));
+                let mut pk = exact.clone();
+                pk.pad = f32::INFINITY;
+                new_plan_tess = Some((pa, pk, p.clone()));
+                Some((p, (0.0, 0.0)))
+            }
+            (None, None) => None,
         };
         let moved = point(px(moved.0), px(moved.1));
         window.with_content_mask(Some(ContentMask { bounds: b }), |window| {
             let t2 = measure.then(std::time::Instant::now);
             for (paths, color) in flat.iter() { for path in paths.iter() { window.paint_path_at(path, moved, *color); } }
             if let Some(t2) = t2 { sp[2] += t2.elapsed().as_secs_f32() * 1000.0; }
-            if !probe.is_empty() {
-                // the probed net or part itself, over the rest dimmed (tessellated once a camera, as the plot is)
-                let stamp = { use std::hash::{Hash, Hasher}; let mut hs = std::collections::hash_map::DefaultHasher::new(); probe.hash(&mut hs); hs.finish() };
-                // (the lit pieces are of the chunks the order shows: a layer hidden since they were made lights them no more)
-                let lit_sig = { use std::hash::{Hash, Hasher}; let mut hs = std::collections::hash_map::DefaultHasher::new(); order.iter().for_each(|&(i, _)| i.hash(&mut hs)); hs.finish() };
-                let lp = match this.update(cx, |app, _| app.screens.pv(slot).lit_tess.as_ref().filter(|t| t.0 == exact && t.1 == stamp && t.2 == lit_sig).map(|t| t.3.clone())) {
-                    Some(p) => p,
-                    None => { let p = std::rc::Rc::new(lit_paths(&chunks, &order, &probe, &v, b.origin, w, h, edge)); this.update(cx, |app, _| app.screens.pv(slot).lit_tess = Some((exact.clone(), stamp, lit_sig, p.clone()))); p }
-                };
-                if !lp.is_empty() { window.paint_quad(fill(b, dim)); for (path, color) in lp.iter() { window.paint_path(path.clone(), *color); } }
+            if let Some(lp) = &lp {
+                if !lp.is_empty() { window.paint_quad(fill(b, dim)); for (path, color) in lp.iter() { window.paint_path_at(path, point(px(0.), px(0.)), *color); } }
                 paint_marks(window, &chunks, &probe, &v, b.origin, w, h);
             }
             if let Some(p) = &lit { paint_lit(window, p, &v, b.origin, w, h); }
             // the routing plan's bands and regions over the board, read-only (the hub's mgmt.plan data; steering is in KiCad), only while the Plan panel is
             // open: drawn always, a proposed plan's grey corridors covered the board with nothing saying what they were or how to hide them (Nov 16)
-            if fkey.starts_with("0|") { let draw = this.update(cx, |app, _| if plan_shown(&app.screens.mgmt.peek()) { app.screens.mgmt.data("plan")["draw"].clone() } else { serde_json::Value::Null }); if !draw.is_null() { paint_plan(window, &draw, &v, b.origin, w, h); } }
+            if let Some((paths, d)) = &plan_draw {
+                let shift = point(px(d.0), px(d.1));
+                for (path, color) in paths.iter() { window.paint_path_at(path, shift, *color); }
+            }
         });
-        if let Some(t0) = t0 {
-            let ms = t0.elapsed().as_secs_f32() * 1000.0;
-            this.update(cx, |app, _| { let pv = &mut app.screens.pv(slot); if pv.paint_ms.len() >= 4096 { pv.paint_ms.remove(0); } pv.paint_ms.push(ms); if pv.split.len() >= 4096 { pv.split.remove(0); } pv.split.push(sp); });
+        let ms = t0.map(|t0| t0.elapsed().as_secs_f32() * 1000.0);
+        if new_geo.is_some() || new_lit_tess.is_some() || new_plan_tess.is_some() || ms.is_some() || has_plot_click {
+            this.update(cx, |app, _| {
+                if has_plot_click && app.screens.plot_click.as_ref().map_or(false, |c| c.1 != fkey) {
+                    // click to the first painted plot: what the person feels (the metric the gate asks for)
+                    // (a paint of the plot that was on show at the press is not it: the press asked for another)
+                    let (t, _) = app.screens.plot_click.take().unwrap();
+                    app.m("plot_painted", serde_json::json!({"ms": (t.elapsed().as_secs_f64() * 1e6).round() / 1e3, "key": fkey.clone(), "chunks": chunks.len()}));
+                }
+                let pv = app.screens.pv(slot);
+                if let Some((geo, f)) = new_geo { pv.tess = Some(geo); pv.flat = Some((order_sig, f)); }
+                if let Some(lt) = new_lit_tess { pv.lit_tess = Some(lt); }
+                if let Some(pt) = new_plan_tess { pv.plan_tess = Some(pt); }
+                if let Some(ms) = ms {
+                    if pv.paint_ms.len() >= 4096 { pv.paint_ms.remove(0); }
+                    pv.paint_ms.push(ms);
+                    if pv.split.len() >= 4096 { pv.split.remove(0); }
+                    pv.split.push(sp);
+                }
+            });
         }
-        // click to the first painted plot: what the person feels (the metric the gate asks for)
-        // (a paint of the plot that was on show at the press is not it: the press asked for another)
-        this.update(cx, |app, _| { if app.screens.plot_click.as_ref().map_or(false, |c| c.1 != fkey) { let (t, _) = app.screens.plot_click.take().unwrap(); app.m("plot_painted", serde_json::json!({"ms": (t.elapsed().as_secs_f64() * 1e6).round() / 1e3, "key": fkey.clone(), "chunks": chunks.len()})); } });
+        if need_tess_ahead { tess_ahead(&this, cx, slot, &chunks, v, b); }
     }).size_full();
     div().id(SharedString::from(format!("plot-{slot}"))).flex_1().min_h_0().bg(c("view")).child(el)
         .when_some(focus, |d, f| d.track_focus(&f).key_context("Viewer Plot").on_key_down(cx.listener(move |this, e: &KeyDownEvent, _, cx| {

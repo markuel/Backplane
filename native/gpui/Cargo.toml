@@ -75,7 +75,7 @@ zed-xim = { path = "vendor/zed-xim" }
 xim-ctext = { path = "vendor/xim-ctext" }
 
 [profile.release]
-opt-level = "s"
+opt-level = 3
 strip = "symbols"
 debug = 0
 lto = "fat"
@@ -92,7 +92,7 @@ incremental = true
 strip = "none"
 
 [profile.fast.package."*"]
-opt-level = "s"
+opt-level = 3
 
 # Test builds (cargo test uses dev): line tables for panic backtraces, none for dependencies; less to compile and link on every edit.
 [profile.dev]

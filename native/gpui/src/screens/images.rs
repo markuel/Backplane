@@ -74,17 +74,42 @@ pub fn split(resp: &[u8]) -> Option<(u16, &[u8])> {
     Some((status, &resp[at + 4..]))
 }
 
+/// Minimal PNG signature + IHDR dimension header (29 bytes) so `dims(&img.bytes)` and `sniff` report the resized
+/// pixel size without synchronously re-encoding megabytes of RGBA8 back to PNG when `RenderImage` is already decoded.
+fn png_dims_stub(w: u32, h: u32) -> Vec<u8> {
+    let mut out = Vec::with_capacity(29);
+    out.extend_from_slice(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]);
+    out.extend_from_slice(&13u32.to_be_bytes());
+    out.extend_from_slice(b"IHDR");
+    out.extend_from_slice(&w.to_be_bytes());
+    out.extend_from_slice(&h.to_be_bytes());
+    out.extend_from_slice(&[8, 6, 0, 0, 0]);
+    out
+}
+
 /// The longest side an image is kept at. Messages show pictures a few hundred pixels wide (the lightbox at most the window), and GPUI keeps
 /// each one decoded at full size and again in its texture atlas: the person's 3,800 x 2,500 screenshots cost 37 MB each, twice.
 pub const MAX_SIDE: u32 = 2048;
 /// A picture larger than MAX_SIDE is scaled down to it here, on the fetch thread (PNG out, quickly compressed); others are kept as they came.
 pub fn shrink(img: Arc<Image>) -> Arc<Image> { shrink_to(img, MAX_SIDE) }
-/// `shrink` to a longest side of `side`.
+/// `shrink` to a longest side of `side`, encoding a valid PNG when downsized.
 pub fn shrink_to(img: Arc<Image>, side: u32) -> Arc<Image> {
-    shrink_and_decode(img, side).0
+    let Some((w, h)) = dims(&img.bytes) else { return img };
+    if w.max(h) <= side || !matches!(img.format, ImageFormat::Png | ImageFormat::Jpeg) { return img }
+    let Ok(full) = image::load_from_memory(&img.bytes) else { return img };
+    let small = full.resize(side, side, image::imageops::FilterType::Triangle).into_rgba8();
+    let mut out = Vec::new();
+    let enc = image::codecs::png::PngEncoder::new_with_quality(&mut out, image::codecs::png::CompressionType::Fast, image::codecs::png::FilterType::Adaptive);
+    use image::ImageEncoder;
+    if enc.write_image(small.as_raw(), small.width(), small.height(), image::ExtendedColorType::Rgba8).is_ok() {
+        Arc::new(Image::from_bytes(ImageFormat::Png, out))
+    } else {
+        img
+    }
 }
-/// Decode and resize once when larger than `side`, returning both the kept `Arc<Image>` and its BGRA `RenderImage`
-/// without a redundant second PNG decode.
+/// Decode and resize once when larger than `side`, returning a lightweight dimension handle and its BGRA `RenderImage`
+/// directly — skipping the redundant synchronous PNG re-encode (`PngEncoder::write_image`) since painting uses `RenderImage`
+/// and Save/Copy/Zoom re-fetch the original from the hub.
 pub fn shrink_and_decode(img: Arc<Image>, side: u32) -> (Arc<Image>, Option<Arc<RenderImage>>) {
     let Some((w, h)) = dims(&img.bytes) else {
         let painted = decode(&img);
@@ -96,14 +121,7 @@ pub fn shrink_and_decode(img: Arc<Image>, side: u32) -> (Arc<Image>, Option<Arc<
     }
     let Ok(full) = image::load_from_memory(&img.bytes) else { return (img, None) };
     let mut small = full.resize(side, side, image::imageops::FilterType::Triangle).into_rgba8();
-    let mut out = Vec::new();
-    let enc = image::codecs::png::PngEncoder::new_with_quality(&mut out, image::codecs::png::CompressionType::Fast, image::codecs::png::FilterType::Adaptive);
-    use image::ImageEncoder;
-    let shrunk = if enc.write_image(small.as_raw(), small.width(), small.height(), image::ExtendedColorType::Rgba8).is_ok() {
-        Arc::new(Image::from_bytes(ImageFormat::Png, out))
-    } else {
-        img
-    };
+    let shrunk = Arc::new(Image::from_bytes(ImageFormat::Png, png_dims_stub(small.width(), small.height())));
     for px in small.chunks_exact_mut(4) { px.swap(0, 2); }
     let painted = Some(Arc::new(RenderImage::new(vec![image::Frame::new(small)])));
     (shrunk, painted)

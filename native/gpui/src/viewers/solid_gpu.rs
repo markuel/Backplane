@@ -11,6 +11,12 @@ const FORMAT: gpu::TextureFormat = gpu::TextureFormat::Bgra8UnormSrgb; // the by
 const DEPTH: gpu::TextureFormat = gpu::TextureFormat::Depth32Float;
 /// A GPU that takes this long for one picture is stuck: the page draws that picture itself.
 const WAIT_MS: u32 = 2000;
+/// Maximum number of cached mesh layer vertex buffers retained in VRAM across models/tiles.
+const MAX_CACHED_MODELS: usize = 512;
+/// Maximum total vertex buffer VRAM retained across recently used models/tiles (256 MiB).
+const MAX_CACHED_VRAM_BYTES: usize = 256 << 20;
+/// Maximum pooled CPU readback buffers kept to avoid repeated multi-MB allocations.
+const MAX_READBACK_POOL: usize = 2;
 
 #[repr(C)] #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 struct Params { eye: [f32; 4], right: [f32; 4], up: [f32; 4], fwd: [f32; 4], proj: [f32; 4], bg: [f32; 4], bg2: [f32; 4] }
@@ -41,10 +47,23 @@ fn vertices(m: &Mesh, group: Option<u32>) -> (Vec<Vert>, u32) {
 struct Target { size: (u32, u32), msaa: gpu::Texture, msaa_view: gpu::TextureView, depth: gpu::Texture, depth_view: gpu::TextureView, resolve: gpu::Texture, resolve_view: gpu::TextureView, read: gpu::Buffer }
 /// A layer of the model in a buffer of its own (the board, a part frame): `mesh` names it (a Weak keeps its allocation, so no later mesh can
 /// take its address and be mistaken for it), `group` its fade group (None: each triangle's own).
-struct Model { mesh: Weak<Mesh>, group: Option<u32>, verts: gpu::Buffer, opaque: u32, total: u32 }
+struct Model { mesh: Weak<Mesh>, group: Option<u32>, verts: gpu::Buffer, opaque: u32, total: u32, bytes: usize, last_used: u64 }
 struct Pipelines { bg: gpu::RenderPipeline, opaque: gpu::RenderPipeline, depth: gpu::RenderPipeline, blend: gpu::RenderPipeline, fade: gpu::RenderPipeline }
 /// `fades`: each group's fade (Mesh::groups), host memory rewritten for each picture, `cap` floats long
-pub struct Gpu { ctx: gpu::Context, encoder: gpu::CommandEncoder, pipes: Pipelines, targets: Vec<Target>, models: Vec<Model>, fades: Option<(gpu::Buffer, usize)>, last: Option<gpu::SyncPoint>, pub device: String }
+pub struct Gpu {
+    ctx: gpu::Context,
+    encoder: gpu::CommandEncoder,
+    pipes: Pipelines,
+    targets: Vec<Target>,
+    models: Vec<Model>,
+    draws: Vec<(gpu::Buffer, u32, u32)>,
+    fades: Option<(gpu::Buffer, usize)>,
+    fades_scratch: Vec<f32>,
+    readback_pool: Vec<Vec<u8>>,
+    tick: u64,
+    last: Option<gpu::SyncPoint>,
+    pub device: String,
+}
 
 /// Copies `n` bytes out of the read buffer. It is host memory the CPU does not cache (blade offers none that is: `Upload` is write-combined system memory, and
 /// `Shared` can be the card's own memory across the bus, 75 to 150 ms for one 1600 x 1000 picture on an RTX 5080), where ordinary loads crawl and streaming
@@ -314,37 +333,136 @@ impl Gpu {
         if ctx.capabilities().sample_count_mask & SAMPLES == 0 || (info.is_software_emulated && !allow_software) { return None }
         let encoder = ctx.create_command_encoder(gpu::CommandEncoderDesc { name: "solid", buffer_count: 2 });
         let pipes = pipelines(&ctx);
-        Some(Gpu { ctx, encoder, pipes, targets: Vec::new(), models: Vec::new(), fades: None, last: None, device: info.device_name })
+        Some(Gpu {
+            ctx,
+            encoder,
+            pipes,
+            targets: Vec::new(),
+            models: Vec::new(),
+            draws: Vec::new(),
+            fades: None,
+            fades_scratch: Vec::new(),
+            readback_pool: Vec::new(),
+            tick: 0,
+            last: None,
+            device: info.device_name,
+        })
     }
     fn wait(&mut self) -> bool { match self.last.take() { Some(s) => self.ctx.wait_for(&s, WAIT_MS), None => true } }
-    /// The layers into buffers of their own, each once: a layer already there stays (a part that arrives uploads only itself), one no
-    /// longer in the model goes.
+    fn take_readback(&mut self, n: usize) -> Vec<u8> {
+        if let Some(i) = self.readback_pool.iter().position(|b| b.capacity() >= n) {
+            let mut b = self.readback_pool.swap_remove(i);
+            b.clear();
+            return b;
+        }
+        Vec::with_capacity(n)
+    }
+    /// Return a previously rendered BGRA buffer to the pool so subsequent frames can reuse its allocation.
+    pub fn recycle_readback(&mut self, mut buf: Vec<u8>) {
+        if buf.capacity() == 0 || self.readback_pool.len() >= MAX_READBACK_POOL { return }
+        buf.clear();
+        self.readback_pool.push(buf);
+    }
+    /// The layers into buffers of their own, each once: layers already cached stay (retained across tiles by a bounded LRU),
+    /// and all missing layers are uploaded in one staging buffer + one command-encoder submit + one fence wait.
     fn upload(&mut self, layers: &[(&Arc<Mesh>, Option<u32>)]) -> bool {
+        self.tick = self.tick.wrapping_add(1);
+        let now = self.tick;
         let same = |m: &Model, l: &(&Arc<Mesh>, Option<u32>)| Weak::as_ptr(&m.mesh) == Arc::as_ptr(l.0) && m.group == l.1;
-        if self.models.len() == layers.len() && self.models.iter().zip(layers).all(|(m, l)| same(m, l)) { return true }
-        if !self.wait() { return false }
-        let mut old = std::mem::take(&mut self.models);
-        let mut ok = true;
-        for l in layers {
-            if let Some(i) = old.iter().position(|m| same(m, l)) { self.models.push(old.swap_remove(i)); continue }
-            if !ok { continue }
+        struct PendingUpload {
+            layer_idx: usize,
+            mesh: Weak<Mesh>,
+            group: Option<u32>,
+            data: Vec<Vert>,
+            opaque: u32,
+            offset: usize,
+            byte_len: usize,
+        }
+        let mut resolved: Vec<Option<(gpu::Buffer, u32, u32)>> = vec![None; layers.len()];
+        let mut pending: Vec<PendingUpload> = Vec::new();
+        let mut staging_size: usize = 0;
+
+        for (layer_idx, l) in layers.iter().enumerate() {
+            if l.0.tris.is_empty() { continue }
+            if let Some(m) = self.models.iter_mut().find(|m| same(m, l)) {
+                m.last_used = now;
+                resolved[layer_idx] = Some((m.verts, m.opaque, m.total));
+                continue;
+            }
             let (data, opaque) = vertices(l.0, l.1);
             if data.is_empty() { continue }
-            let bytes: &[u8] = bytemuck::cast_slice(&data);
-            let staging = self.ctx.create_buffer(gpu::BufferDesc { name: "solid-upload", size: bytes.len() as u64, memory: gpu::Memory::Upload });
-            let verts = self.ctx.create_buffer(gpu::BufferDesc { name: "solid-verts", size: bytes.len() as u64, memory: gpu::Memory::Device });
-            unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), staging.data(), bytes.len()); }
+            let byte_len = data.len() * std::mem::size_of::<Vert>();
+            let offset = (staging_size + 15) & !15;
+            staging_size = offset + byte_len;
+            pending.push(PendingUpload { layer_idx, mesh: Arc::downgrade(l.0), group: l.1, data, opaque, offset, byte_len });
+        }
+
+        if !pending.is_empty() {
+            if !self.wait() { return false }
+            let staging = self.ctx.create_buffer(gpu::BufferDesc { name: "solid-upload", size: staging_size as u64, memory: gpu::Memory::Upload });
+            let mut created: Vec<(PendingUpload, gpu::Buffer)> = Vec::with_capacity(pending.len());
+            for p in pending {
+                let verts = self.ctx.create_buffer(gpu::BufferDesc { name: "solid-verts", size: p.byte_len as u64, memory: gpu::Memory::Device });
+                let bytes: &[u8] = bytemuck::cast_slice(&p.data);
+                // SAFETY: `staging` has size `staging_size >= p.offset + bytes.len()`, and each slice is disjoint.
+                unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), staging.data().add(p.offset), bytes.len()); }
+                created.push((p, verts));
+            }
             self.ctx.sync_buffer(staging);
             self.encoder.start();
-            self.encoder.transfer("solid-upload").copy_buffer_to_buffer(staging.into(), verts.into(), bytes.len() as u64);
+            {
+                let mut transfer = self.encoder.transfer("solid-upload");
+                for (p, verts) in &created {
+                    transfer.copy_buffer_to_buffer(staging.at(p.offset as u64), (*verts).into(), p.byte_len as u64);
+                }
+            }
             let done = self.ctx.submit(&mut self.encoder);
-            ok = self.ctx.wait_for(&done, WAIT_MS);
+            let ok = self.ctx.wait_for(&done, WAIT_MS);
             self.ctx.destroy_buffer(staging);
-            if !ok { self.ctx.destroy_buffer(verts); continue }
-            self.models.push(Model { mesh: Arc::downgrade(l.0), group: l.1, verts, opaque, total: data.len() as u32 });
+            if !ok {
+                for (_, verts) in created { self.ctx.destroy_buffer(verts); }
+                return false;
+            }
+            for (p, verts) in created {
+                let total = p.data.len() as u32;
+                resolved[p.layer_idx] = Some((verts, p.opaque, total));
+                self.models.push(Model { mesh: p.mesh, group: p.group, verts, opaque: p.opaque, total, bytes: p.byte_len, last_used: now });
+            }
         }
-        for m in old { self.ctx.destroy_buffer(m.verts); } // in the model's order: kept or uploaded, as asked
-        ok
+
+        self.draws.clear();
+        for d in resolved.into_iter().flatten() {
+            self.draws.push(d);
+        }
+
+        // Reclaim dead meshes (dropped CPU Arcs) and enforce bounded LRU VRAM cache without touching current-frame layers.
+        let has_dead = self.models.iter().any(|m| m.last_used < now && m.mesh.strong_count() == 0);
+        let mut total_bytes: usize = self.models.iter().map(|m| m.bytes).sum();
+        let over_budget = self.models.len() > MAX_CACHED_MODELS || total_bytes > MAX_CACHED_VRAM_BYTES;
+        if has_dead || over_budget {
+            if !self.wait() { return false }
+            let mut i = 0;
+            while i < self.models.len() {
+                if self.models[i].last_used < now && self.models[i].mesh.strong_count() == 0 {
+                    let m = self.models.swap_remove(i);
+                    total_bytes = total_bytes.saturating_sub(m.bytes);
+                    self.ctx.destroy_buffer(m.verts);
+                } else {
+                    i += 1;
+                }
+            }
+            while self.models.len() > MAX_CACHED_MODELS || total_bytes > MAX_CACHED_VRAM_BYTES {
+                let Some(victim) = self.models.iter().enumerate()
+                    .filter(|(_, m)| m.last_used < now)
+                    .min_by_key(|(_, m)| m.last_used)
+                    .map(|(idx, _)| idx)
+                else { break };
+                let m = self.models.swap_remove(victim);
+                total_bytes = total_bytes.saturating_sub(m.bytes);
+                self.ctx.destroy_buffer(m.verts);
+            }
+        }
+        true
     }
     /// The targets for this size; the draft's and the picture at rest's both stay, they alternate through a drag.
     fn target(&mut self, size: (u32, u32)) -> usize {
@@ -380,8 +498,12 @@ impl Gpu {
         }
         let (buf, _) = self.fades.unwrap();
         let mut any = false;
-        let vals: Vec<f32> = (0..n).map(|g| if g == 0 { 1.0 } else { let f = fades.get(g).copied().unwrap_or(1.0).clamp(0.0, 1.0); any |= f < 1.0; f }).collect();
-        unsafe { std::ptr::copy_nonoverlapping(vals.as_ptr() as *const u8, buf.data(), vals.len() * 4); }
+        self.fades_scratch.clear();
+        for g in 0..n {
+            let f = if g == 0 { 1.0 } else { let f = fades.get(g).copied().unwrap_or(1.0).clamp(0.0, 1.0); any |= f < 1.0; f };
+            self.fades_scratch.push(f);
+        }
+        unsafe { std::ptr::copy_nonoverlapping(self.fades_scratch.as_ptr() as *const u8, buf.data(), self.fades_scratch.len() * 4); }
         self.ctx.sync_buffer(buf);
         any
     }
@@ -392,11 +514,9 @@ impl Gpu {
         let at = self.target(size);
         if !self.wait() { return None }
         let (msaa, depth, resolve, read) = { let t = &self.targets[at]; (t.msaa_view, t.depth_view, t.resolve_view, t.read) };
-        if !self.wait() { return None }
         let fading = self.put_fades(fades);
         let fbuf = self.fades?.0;
         let src = self.targets[at].resolve;
-        let draws: Vec<(gpu::Buffer, u32, u32)> = self.models.iter().map(|m| (m.verts, m.opaque, m.total)).collect();
         let f = 1.0 / (FOV / 2.0).tan(); let v = |a: [f32; 3]| [a[0], a[1], a[2], 0.0]; let e = cam.eye();
         let params = Params { eye: v(e), right: v(cam.right), up: v(cam.up), fwd: v(cam.fwd), proj: [f * h as f32 / w as f32, f, (cam.dist * 0.02).max(1e-3), 0.0 /* the pass: 0 at rest, 1 fading parts only */],
             bg: { let t = back.linear().0; [t[0], t[1], t[2], 1.0] }, bg2: { let b = back.linear().1; [b[0], b[1], b[2], h as f32] } };
@@ -408,25 +528,26 @@ impl Gpu {
             { let mut p = pass.with(&self.pipes.bg); p.bind(0, &BgData { params }); p.draw(0, 3, 0, 1); }
             // every layer's opaque triangles, then the translucent ones' depth, then their colour, then the parts fading in, over all of it
             let data = |verts: gpu::Buffer, params: Params| ModelData { params, verts: verts.into(), fades: fbuf.into() };
-            { let mut p = pass.with(&self.pipes.opaque); for &(v, opaque, _) in &draws { if opaque > 0 { p.bind(0, &data(v, params)); p.draw(0, opaque, 0, 1); } } }
-            if draws.iter().any(|d| d.2 > d.1) {
-                { let mut p = pass.with(&self.pipes.depth); for &(v, opaque, total) in &draws { if total > opaque { p.bind(0, &data(v, params)); p.draw(opaque, total - opaque, 0, 1); } } }
-                { let mut p = pass.with(&self.pipes.blend); for &(v, opaque, total) in &draws { if total > opaque { p.bind(0, &data(v, params)); p.draw(opaque, total - opaque, 0, 1); } } }
+            { let mut p = pass.with(&self.pipes.opaque); for &(v, opaque, _) in &self.draws { if opaque > 0 { p.bind(0, &data(v, params)); p.draw(0, opaque, 0, 1); } } }
+            if self.draws.iter().any(|d| d.2 > d.1) {
+                { let mut p = pass.with(&self.pipes.depth); for &(v, opaque, total) in &self.draws { if total > opaque { p.bind(0, &data(v, params)); p.draw(opaque, total - opaque, 0, 1); } } }
+                { let mut p = pass.with(&self.pipes.blend); for &(v, opaque, total) in &self.draws { if total > opaque { p.bind(0, &data(v, params)); p.draw(opaque, total - opaque, 0, 1); } } }
             }
-            if fading { let mut q = params; q.proj[3] = 1.0; let mut p = pass.with(&self.pipes.fade); for &(v, _, total) in &draws { p.bind(0, &data(v, q)); p.draw(0, total, 0, 1); } }
+            if fading { let mut q = params; q.proj[3] = 1.0; let mut p = pass.with(&self.pipes.fade); for &(v, _, total) in &self.draws { p.bind(0, &data(v, q)); p.draw(0, total, 0, 1); } }
         }
         self.encoder.transfer("solid-read").copy_texture_to_buffer(src.into(), read.into(), size.0 * 4, gpu::Extent { width: size.0, height: size.1, depth: 1 });
         let done = self.ctx.submit(&mut self.encoder);
         if !self.ctx.wait_for(&done, WAIT_MS) { self.last = Some(done); return None }
         self.ctx.sync_buffer(read);
-        let n = w * h * 4; let mut px = Vec::with_capacity(n);
+        let n = w * h * 4;
+        let mut px = self.take_readback(n);
         unsafe { read_back(read.data(), px.as_mut_ptr(), n); px.set_len(n); }
         Some(px)
     }
 }
 impl Gpu {
     /// The model's buffer off the device (its page was put away); the next picture uploads it again.
-    pub fn forget(&mut self) { if self.wait() { for m in std::mem::take(&mut self.models) { self.ctx.destroy_buffer(m.verts); } } }
+    pub fn forget(&mut self) { if self.wait() { self.draws.clear(); for m in std::mem::take(&mut self.models) { self.ctx.destroy_buffer(m.verts); } } }
 }
 impl Drop for Gpu {
     fn drop(&mut self) {

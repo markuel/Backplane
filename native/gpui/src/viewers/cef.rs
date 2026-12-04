@@ -45,6 +45,9 @@ pub struct Tab {
     pub paints: std::sync::atomic::AtomicU64,
     /// a resize in flight (when, the physical width asked for) and how long the last one took to reach a painted frame (ms, -1 none)
     resize_at: Mutex<Option<(std::time::Instant, u32)>>, resize_done: Arc<Mutex<f64>>,
+    /// windowed on Linux: coalesced resize-probe target `(started_at, native_window, (want_w, want_h))`; `None` cancels the probe
+    resize_probe: Arc<Mutex<Option<(std::time::Instant, u64, (i32, i32))>>>,
+    resize_probe_running: Arc<AtomicBool>,
     /// windowed: the client window it is a child of, and its own native window once CEF made it (0 before)
     pub host: Option<native::Host>, native: std::sync::atomic::AtomicU64,
     /// windowed on X11: the container window of ours Chromium's is a child of (cef_native::container), 0 elsewhere
@@ -70,12 +73,73 @@ wrap_render_handler! {
             if let Some(i) = info { i.device_scale_factor = self.tab.scale_milli.load(Ordering::Relaxed) as f32 / 1000.0; return true as _; }
             false as _
         }
-        fn on_paint(&self, _b: Option<&mut Browser>, ty: PaintElementType, _dirty: Option<&[Rect]>, buffer: *const u8, width: ::std::os::raw::c_int, height: ::std::os::raw::c_int) {
+        fn on_paint(&self, _b: Option<&mut Browser>, ty: PaintElementType, dirty: Option<&[Rect]>, buffer: *const u8, width: ::std::os::raw::c_int, height: ::std::os::raw::c_int) {
             if ty != PaintElementType::default() || buffer.is_null() || width <= 0 || height <= 0 { return }
             self.tab.paints.fetch_add(1, Ordering::Relaxed);
             { let mut r = self.tab.resize_at.lock().unwrap(); if let Some((t0, w)) = *r { if width as u32 == w { *self.tab.resize_done.lock().unwrap() = t0.elapsed().as_secs_f64() * 1e3; *r = None; } } }
-            let bytes = unsafe { std::slice::from_raw_parts(buffer, width as usize * height as usize * 4) }.to_vec();
-            { let mut st = self.tab.st.lock().unwrap(); st.frame = Some(Frame { w: width as u32, h: height as u32, bgra: bytes }); st.fresh = true; }
+            let (uw, uh) = (width as usize, height as usize);
+            let len = uw.saturating_mul(uh).saturating_mul(4);
+            let src = unsafe { std::slice::from_raw_parts(buffer, len) };
+            {
+                let mut st = self.tab.st.lock().unwrap();
+                let same_dims = st.frame.as_ref().is_some_and(|f| f.w == width as u32 && f.h == height as u32 && f.bgra.len() == len);
+                if same_dims {
+                    let dst = &mut st.frame.as_mut().unwrap().bgra;
+                    let rects = dirty.unwrap_or(&[]);
+                    let mut covers_all = rects.is_empty();
+                    if !covers_all {
+                        let mut dirty_px: usize = 0;
+                        let total_px = uw.saturating_mul(uh);
+                        for r in rects {
+                            if r.width <= 0 || r.height <= 0 { continue }
+                            let x0 = (r.x.max(0) as usize).min(uw);
+                            let y0 = (r.y.max(0) as usize).min(uh);
+                            let x1 = (r.x.saturating_add(r.width).max(0) as usize).min(uw);
+                            let y1 = (r.y.saturating_add(r.height).max(0) as usize).min(uh);
+                            if x1 <= x0 || y1 <= y0 { continue }
+                            dirty_px = dirty_px.saturating_add((x1 - x0) * (y1 - y0));
+                            if dirty_px.saturating_mul(4) >= total_px.saturating_mul(3) { covers_all = true; break }
+                        }
+                    }
+                    if covers_all {
+                        dst.copy_from_slice(src);
+                    } else {
+                        let row_bytes = uw * 4;
+                        let mut patched_any = false;
+                        for r in rects {
+                            if r.width <= 0 || r.height <= 0 { continue }
+                            let x0 = (r.x.max(0) as usize).min(uw);
+                            let y0 = (r.y.max(0) as usize).min(uh);
+                            let x1 = (r.x.saturating_add(r.width).max(0) as usize).min(uw);
+                            let y1 = (r.y.saturating_add(r.height).max(0) as usize).min(uh);
+                            if x1 <= x0 || y1 <= y0 { continue }
+                            patched_any = true;
+                            let span_bytes = (x1 - x0) * 4;
+                            let x0_bytes = x0 * 4;
+                            for y in y0..y1 {
+                                let off = y * row_bytes + x0_bytes;
+                                dst[off..off + span_bytes].copy_from_slice(&src[off..off + span_bytes]);
+                            }
+                        }
+                        if !patched_any {
+                            dst.copy_from_slice(src);
+                        }
+                    }
+                } else {
+                    match st.frame.as_mut() {
+                        Some(f) => {
+                            f.w = width as u32;
+                            f.h = height as u32;
+                            f.bgra.clear();
+                            f.bgra.extend_from_slice(src);
+                        }
+                        None => {
+                            st.frame = Some(Frame { w: width as u32, h: height as u32, bgra: src.to_vec() });
+                        }
+                    }
+                }
+                st.fresh = true;
+            }
             let _ = self.tab.wake.try_send(());
         }
     }
@@ -482,7 +546,7 @@ impl Tab {
         static NEXT_TAB_ID: AtomicU64 = AtomicU64::new(1);
         let frame = host.and_then(native::container).map_or(0, |c| match c { native::Host::X11(id) => id as u64, _ => 0 });
         if frame != 0 { native::register_press_wake(frame, wake.clone()); }
-        Arc::new(Tab { st: Mutex::new(State { url: url.into(), ..Default::default() }), browser: Mutex::new(None), cursor: Mutex::new(Cur::Default), w: w.max(1).into(), h: h.max(1).into(), scale_milli: ((scale * 1000.0) as u32).into(), wake, hidden: AtomicBool::new(false), focus_id: NEXT_TAB_ID.fetch_add(1, Ordering::Relaxed), id: AtomicI32::new(0), paints: Default::default(), resize_at: Mutex::new(None), resize_done: Arc::new(Mutex::new(-1.0)), placed_size: Mutex::new((0, 0)), frame, host, native: Default::default(), reinject: AtomicU32::new(0) })
+        Arc::new(Tab { st: Mutex::new(State { url: url.into(), ..Default::default() }), browser: Mutex::new(None), cursor: Mutex::new(Cur::Default), w: w.max(1).into(), h: h.max(1).into(), scale_milli: ((scale * 1000.0) as u32).into(), wake, hidden: AtomicBool::new(false), focus_id: NEXT_TAB_ID.fetch_add(1, Ordering::Relaxed), id: AtomicI32::new(0), paints: Default::default(), resize_at: Mutex::new(None), resize_done: Arc::new(Mutex::new(-1.0)), resize_probe: Arc::new(Mutex::new(None)), resize_probe_running: Arc::new(AtomicBool::new(false)), placed_size: Mutex::new((0, 0)), frame, host, native: Default::default(), reinject: AtomicU32::new(0) })
     }
     /// The browser, taken out of its lock before CEF is called: on macOS CEF runs callbacks on this thread inside the call (`on_before_close` takes
     /// the same lock), so holding it across the call deadlocked the window on closing a tab (test/browser/browser_e2e.py, macos-latest).
@@ -490,7 +554,15 @@ impl Tab {
     fn host<R>(&self, f: impl FnOnce(&BrowserHost) -> R) -> Option<R> { self.with(|b| b.host().map(|h| f(&h))).flatten() }
     pub fn ready(&self) -> bool { self.browser.lock().unwrap().is_some() }
     pub fn cursor(&self) -> Cur { *self.cursor.lock().unwrap() }
-    pub fn take_frame(&self) -> Option<Frame> { let mut st = self.st.lock().unwrap(); if st.fresh { st.fresh = false; st.frame.take() } else { None } }
+    pub fn take_frame(&self) -> Option<Frame> {
+        let mut st = self.st.lock().unwrap();
+        if st.fresh {
+            st.fresh = false;
+            st.frame.as_ref().map(|f| Frame { w: f.w, h: f.h, bgra: f.bgra.clone() })
+        } else {
+            None
+        }
+    }
     pub fn resize(&self, w: u32, h: u32, scale: f32) {
         let (w, h, sm) = (w.max(1), h.max(1), (scale * 1000.0) as u32);
         let changed = self.w.swap(w, Ordering::Relaxed) != w || self.h.swap(h, Ordering::Relaxed) != h || self.scale_milli.swap(sm, Ordering::Relaxed) != sm;
@@ -556,14 +628,52 @@ impl Tab {
     pub fn outer(&self) -> u64 { if self.frame != 0 { self.frame } else { self.native() } }
     pub fn place(&self, r: Option<native::R>) {
         let w = self.native();
+        if r.is_none() {
+            *self.resize_probe.lock().unwrap() = None;
+        }
         // a new size: how long until Chromium's own widget has it (the e2e's resize measure, windowed)
-        if let (Some(r), true) = (r, w != 0) { let mut last = self.placed_size.lock().unwrap();
-            if *last != (r.w, r.h) { let first = *last == (0, 0); *last = (r.w, r.h); if first { return self.place_now(w, Some(r)) }
+        if let (Some(r), true) = (r, w != 0) {
+            let mut last = self.placed_size.lock().unwrap();
+            if *last != (r.w, r.h) {
+                let first = *last == (0, 0);
+                *last = (r.w, r.h);
+                drop(last);
+                if first { return self.place_now(w, Some(r)) }
                 // native::inner_size is only implemented on Linux/X11 (returns None on Windows/macOS).
+                // Coalesce into at most one active probe thread per tab so dragging a pane border never spawns dozens of threads.
                 if cfg!(target_os = "linux") {
-                    let (t0, done, want) = (std::time::Instant::now(), self.resize_ms_cell(), (r.w, r.h));
-                    std::thread::spawn(move || { while t0.elapsed().as_secs() < 2 { if native::inner_size(w) == Some(want) { *done.lock().unwrap() = t0.elapsed().as_secs_f64() * 1e3; return } std::thread::sleep(std::time::Duration::from_millis(1)); } });
-                } } }
+                    *self.resize_probe.lock().unwrap() = Some((std::time::Instant::now(), w, (r.w, r.h)));
+                    if self.resize_probe_running.compare_exchange(false, true, Ordering::AcqRel, Ordering::Relaxed).is_ok() {
+                        let (probe, running, done) = (self.resize_probe.clone(), self.resize_probe_running.clone(), self.resize_ms_cell());
+                        std::thread::spawn(move || {
+                            loop {
+                                let Some((t0, win, want)) = *probe.lock().unwrap() else {
+                                    running.store(false, Ordering::Release);
+                                    if probe.lock().unwrap().is_some()
+                                        && running.compare_exchange(false, true, Ordering::AcqRel, Ordering::Relaxed).is_ok()
+                                    {
+                                        continue;
+                                    }
+                                    return;
+                                };
+                                if native::inner_size(win) == Some(want) {
+                                    *done.lock().unwrap() = t0.elapsed().as_secs_f64() * 1e3;
+                                    let mut g = probe.lock().unwrap();
+                                    if g.is_some_and(|(_, gw, gwant)| gw == win && gwant == want) { *g = None; }
+                                    continue;
+                                }
+                                if t0.elapsed().as_secs() >= 2 {
+                                    let mut g = probe.lock().unwrap();
+                                    if g.is_some_and(|(_, gw, gwant)| gw == win && gwant == want) { *g = None; }
+                                    continue;
+                                }
+                                std::thread::sleep(std::time::Duration::from_millis(1));
+                            }
+                        });
+                    }
+                }
+            }
+        }
         self.place_now(w, r)
     }
     fn place_now(&self, w: u64, r: Option<native::R>) {
@@ -602,7 +712,13 @@ impl Tab {
     }
     pub fn edit(&self, cmd: &str) { self.with(|b| if let Some(f) = b.focused_frame() { match cmd { "copy" => f.copy(), "cut" => f.cut(), "paste" => f.paste(), "all" => f.select_all(), "undo" => f.undo(), "redo" => f.redo(), _ => {} } }); }
 }
-impl Drop for Tab { fn drop(&mut self) { let b = self.browser.get_mut().ok().and_then(|b| b.take()); if let Some(b) = b { if let Some(h) = b.0.host() { h.close_browser(true as _); } } } }
+impl Drop for Tab {
+    fn drop(&mut self) {
+        if let Ok(mut g) = self.resize_probe.lock() { *g = None; }
+        let b = self.browser.get_mut().ok().and_then(|b| b.take());
+        if let Some(b) = b { if let Some(h) = b.0.host() { h.close_browser(true as _); } }
+    }
+}
 
 /// CDP `msgs` (each {"method", "params"}) to the engine's page whose address is `url`, in order, on a thread of its own: the e2e's scripted typing on a
 /// windowed page, which goes the way an agent's does (a windowed page takes a person's keys from its own native window, not from send_key_event).

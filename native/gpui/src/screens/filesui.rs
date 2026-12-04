@@ -11,6 +11,8 @@ use std::{collections::HashMap, path::PathBuf};
 
 pub const MAX_ROWS: usize = 5000;
 pub const MAX_TEXT: usize = 256 << 10;
+pub const MAX_TEXT_ENTRIES: usize = 32;
+pub const MAX_TEXT_BYTES: usize = 8 << 20;
 
 #[derive(Clone, Debug, PartialEq, Default)]
 pub enum Mode { #[default] Browse, Rename(String), NewFolder, Delete(String) }
@@ -29,21 +31,63 @@ pub struct FilesUi {
     pub menu: Option<(usize, Point<Pixels>)>,
     pub mode: Mode,
     pub status: String,
-    pub scroll: ScrollHandle,
+    pub scroll: UniformListScrollHandle,
     /// The folder last drawn: a new one clears the selection and the filter.
     pub dir: String,
     pub texts: HashMap<String, Text>,
+    text_used: HashMap<String, u64>,
+    text_tick: u64,
     pub pdf: Pdf,
     /// The preview's scroll (a note's `#` links move it).
     pub preview_scroll: ScrollHandle,
 }
 
+impl FilesUi {
+    fn text_bytes(&self) -> usize {
+        self.texts.values().map(|t| match t { Text::Ready(s) => s.len(), _ => 0 }).sum()
+    }
+    pub fn touch_text(&mut self, url: &str) {
+        if self.texts.contains_key(url) {
+            self.text_tick = self.text_tick.wrapping_add(1);
+            self.text_used.insert(url.to_string(), self.text_tick);
+        }
+    }
+    pub fn insert_text(&mut self, url: String, text: Text) {
+        self.text_tick = self.text_tick.wrapping_add(1);
+        let now = self.text_tick;
+        self.texts.insert(url.clone(), text);
+        self.text_used.insert(url.clone(), now);
+        while self.texts.len() > MAX_TEXT_ENTRIES || (self.texts.len() > 1 && self.text_bytes() > MAX_TEXT_BYTES) {
+            let Some(victim) = self.texts.keys()
+                .filter(|k| k.as_str() != url.as_str())
+                .min_by_key(|k| self.text_used.get(k.as_str()).copied().unwrap_or(0))
+                .cloned()
+            else { break };
+            self.texts.remove(&victim);
+            self.text_used.remove(&victim);
+        }
+    }
+}
+
 // ------------------------------------------------------------------ pure rules
+
+fn contains_ascii_icase(haystack: &str, needle_lower: &[u8]) -> bool {
+    let hb = haystack.as_bytes();
+    if needle_lower.is_empty() { return true }
+    if hb.len() < needle_lower.len() { return false }
+    hb.windows(needle_lower.len()).any(|w| w.iter().zip(needle_lower).all(|(a, b)| a.to_ascii_lowercase() == *b))
+}
 
 /// The rows a filter keeps, as indexes into `rows`: a case-insensitive substring of the name; an empty filter keeps all.
 pub fn visible(rows: &[FileRow], q: &str) -> Vec<usize> {
-    let q = q.trim().to_lowercase();
-    rows.iter().enumerate().filter(|(_, r)| q.is_empty() || r.label.to_lowercase().contains(&q)).map(|(i, _)| i).collect()
+    let q = q.trim();
+    if q.is_empty() { return (0..rows.len()).collect() }
+    if q.is_ascii() {
+        let needle: Vec<u8> = q.bytes().map(|b| b.to_ascii_lowercase()).collect();
+        return rows.iter().enumerate().filter(|(_, r)| contains_ascii_icase(&r.label, &needle)).map(|(i, _)| i).collect();
+    }
+    let ql = q.to_lowercase();
+    rows.iter().enumerate().filter(|(_, r)| r.label.to_lowercase().contains(&ql)).map(|(i, _)| i).collect()
 }
 /// The selection after a navigation key over `len` rows: up/down move by one (down from nothing takes the first), home/end the ends,
 /// pageup/pagedown ten. Always inside the list; None for an empty one.
@@ -132,7 +176,13 @@ pub fn sync(this: &mut Backplane, cx: &mut Context<Backplane>) {
     let file = viewer["file"].clone();
     let url = file["url"].as_str().unwrap_or("").to_string();
     match open.as_str() {
-        "text" if !url.is_empty() && !this.screens.files.texts.contains_key(&url) => fetch_text(this, url, cx),
+        "text" if !url.is_empty() => {
+            if this.screens.files.texts.contains_key(&url) {
+                this.screens.files.touch_text(&url);
+            } else {
+                fetch_text(this, url, cx);
+            }
+        }
         "pdf" if !url.is_empty() => {
             let path = path_of_url(&url);
             if this.screens.files.pdf.path != path { this.screens.files.pdf = Pdf { path: path.clone(), page: 1, ..Default::default() }; }
@@ -147,12 +197,12 @@ fn ask_pdf(this: &mut Backplane, page: u32) {
     let _ = this.tx.try_send(Command::Rpc("pdf.page".into(), Secret(json!({"path": path, "page": page})), "files-pdf"));
 }
 fn fetch_text(this: &mut Backplane, url: String, cx: &mut Context<Backplane>) {
-    this.screens.files.texts.insert(url.clone(), Text::Loading);
-    /* i18n-ok: English kept, drawn through trs */ let Some(t) = this.screens.attacher.target.clone() else { this.screens.files.texts.insert(url, Text::Failed("no hub address".into())); return };
+    this.screens.files.insert_text(url.clone(), Text::Loading);
+    /* i18n-ok: English kept, drawn through trs */ let Some(t) = this.screens.attacher.target.clone() else { this.screens.files.insert_text(url, Text::Failed("no hub address".into())); return };
     cx.spawn(async move |weak, cx| {
         let u = url.clone();
         let r = cx.background_executor().spawn(async move { http_get(&t, &u, MAX_TEXT) }).await;
-        let _ = weak.update(cx, |this, cx| { this.screens.files.texts.insert(url, match r { Ok(b) => Text::Ready(String::from_utf8_lossy(&b).into_owned()), Err(e) => Text::Failed(e) }); cx.notify(); });
+        let _ = weak.update(cx, |this, cx| { this.screens.files.insert_text(url, match r { Ok(b) => Text::Ready(String::from_utf8_lossy(&b).into_owned()), Err(e) => Text::Failed(e) }); cx.notify(); });
     }).detach();
 }
 /// GET `url` on the hub with the token, at most `max` bytes. Its errors are English; where one is drawn it goes through the catalog.
@@ -252,7 +302,7 @@ pub fn act(this: &mut Backplane, d: Do, window: Option<&mut Window>, cx: &mut Co
         Do::Key(k) => {
             let sel = this.screens.files.sel;
             match k.as_str() {
-                "up" | "down" | "home" | "end" | "pageup" | "pagedown" => { let n = step(sel, vis.len(), &k); this.screens.files.sel = n; if let Some(i) = n { this.screens.files.scroll.scroll_to_item(i); } }
+                "up" | "down" | "home" | "end" | "pageup" | "pagedown" => { let n = step(sel, vis.len(), &k); this.screens.files.sel = n; if let Some(i) = n { this.screens.files.scroll.scroll_to_item(i, ScrollStrategy::Center); } }
                 "enter" => if let Some(i) = sel { return act(this, Do::Open(i), window, cx) },
                 "backspace" | "left" => return act(this, Do::Up, window, cx),
                 "right" => if let Some(i) = sel { if row(i).map_or(false, |r| r.kind == "folder") { return act(this, Do::Open(i), window, cx) } },
@@ -386,34 +436,79 @@ pub(super) fn files_body(cx: &mut Context<Backplane>, light: bool, files: &Value
         Mode::Browse => {}
     }
     if !ui.status.is_empty() { col = col.child(div().px_3().py_1().text_size(crate::scale::tpx(11.)).text_color(c("dim")).border_b_1().border_color(c("line")).child(ui.status.clone())); }
-    // the rows: their own scroll pane
-    let mut list = div().id("files-list").flex_1().min_h_0().overflow_y_scroll().track_scroll(&ui.scroll).flex().flex_col();
-    for (n, &k) in vis.iter().take(MAX_ROWS).enumerate() {
-        let r = &rows[k];
-        let (ic, tok) = glyph(&r.kind);
-        let on = ui.sel == Some(n);
-        let (a_open, has_open) = (n, !r.action.is_empty() || crate::viewers::solidcraft_pane::is_cad_file(&r.value) || crate::viewers::solidcraft_pane::is_cad_file(&r.label));
-        list = list.child(div().id(SharedString::from(format!("file-{n}"))).flex().items_center().gap_3().px_3().py_1().cursor_pointer().hover(|s| s.bg(c("raise"))).border_l_2().border_color(if on { c("accent") } else { gpui::Rgba { a: 0., ..c("accent") } }).when(on, |d| d.bg(c("raise"))) /* every row keeps the bar's 2 px, so the picked one does not move */
-            .child(crate::art::icon(ic, 15., c(tok)))
-            .child(div().flex_1().min_w_0().overflow_hidden().whitespace_nowrap().text_color(c(if has_open || r.kind == "folder" { "text" } else { "dim" })).child(r.label.clone()))
-            .child(div().text_size(crate::scale::tpx(11.)).text_color(c("dim")).child(trs(&r.detail)))
-            .on_click(cx.listener(move |this, e: &ClickEvent, w, cx| { if e.click_count() >= 2 || this.screens.files.sel == Some(a_open) { act(this, Do::Open(a_open), Some(w), cx) } else { act(this, Do::Select(a_open), Some(w), cx) } }))
-            .on_mouse_down(MouseButton::Right, cx.listener(move |this, e: &MouseDownEvent, w, cx| { this.screens.files.sel = Some(a_open); this.screens.files.menu = Some((a_open, e.position)); if let Some(f) = &this.screens.files.focus { w.focus(f); } cx.notify(); })));
+    // the rows: virtualized uniform_list so folders with thousands of entries only lay out visible rows
+    let menu_row = ui.menu.and_then(|(i, pos)| vis.get(i).and_then(|&k| rows.get(k)).map(|r| (i, pos, menu_items(r))));
+    let total_rows = rows.len();
+    let shown_count = vis.len().min(MAX_ROWS);
+    let mut list = div().flex_1().min_h_0().flex().flex_col();
+    if shown_count == 0 {
+        list = list.child(div().id("files-list").flex_1().min_h_0().overflow_y_scroll().child(div().px_3().py_2().text_color(c("dim")).child(if files["ready"] == false { trs("Loading…") } else if !files["error"].as_str().unwrap_or("").is_empty() { trs(files["error"].as_str().unwrap_or("")) } else if total_rows == 0 { trs("Empty folder. Drop files here to upload.") } else { trs("Nothing matches") })));
+    } else {
+        let entity = cx.entity();
+        let sel = ui.sel;
+        let ulist = uniform_list("files-list", shown_count, move |range, _window, _cx| {
+            let c = |n: &str| theme::color(light, n);
+            let mut out = Vec::with_capacity(range.len());
+            for n in range {
+                let Some(&k) = vis.get(n) else { continue };
+                let r = &rows[k];
+                let (ic, tok) = glyph(&r.kind);
+                let on = sel == Some(n);
+                let has_open = !r.action.is_empty() || crate::viewers::solidcraft_pane::is_cad_file(&r.value) || crate::viewers::solidcraft_pane::is_cad_file(&r.label);
+                let ent_click = entity.clone();
+                let ent_rclick = entity.clone();
+                out.push(
+                    div()
+                        .id(SharedString::from(format!("file-{n}")))
+                        .w_full()
+                        .flex()
+                        .items_center()
+                        .gap_3()
+                        .px_3()
+                        .py_1()
+                        .cursor_pointer()
+                        .hover(|s| s.bg(c("raise")))
+                        .border_l_2()
+                        .border_color(if on { c("accent") } else { gpui::Rgba { a: 0., ..c("accent") } })
+                        .when(on, |d| d.bg(c("raise"))) /* every row keeps the bar's 2 px, so the picked one does not move */
+                        .child(crate::art::icon(ic, 15., c(tok)))
+                        .child(div().flex_1().min_w_0().overflow_hidden().whitespace_nowrap().text_color(c(if has_open || r.kind == "folder" { "text" } else { "dim" })).child(r.label.clone()))
+                        .child(div().text_size(crate::scale::tpx(11.)).text_color(c("dim")).child(trs(&r.detail)))
+                        .on_click(move |e: &ClickEvent, w, cx| {
+                            ent_click.update(cx, |this, cx| {
+                                if e.click_count() >= 2 || this.screens.files.sel == Some(n) { act(this, Do::Open(n), Some(w), cx) } else { act(this, Do::Select(n), Some(w), cx) }
+                            });
+                        })
+                        .on_mouse_down(MouseButton::Right, move |e: &MouseDownEvent, w, cx| {
+                            ent_rclick.update(cx, |this, cx| {
+                                this.screens.files.sel = Some(n);
+                                this.screens.files.menu = Some((n, e.position));
+                                if let Some(f) = &this.screens.files.focus { w.focus(f); }
+                                cx.notify();
+                            });
+                        }),
+                );
+            }
+            out
+        })
+        .flex_1()
+        .w_full()
+        .track_scroll(ui.scroll.clone());
+        list = list.child(ulist);
+        if total_rows > MAX_ROWS {
+            list = list.child(div().flex_shrink_0().px_3().py_1().text_color(c("dim")).child(tf("gpui.b.files.more", &[("n", (total_rows - MAX_ROWS).into())])));
+        }
     }
-    if rows.len() > MAX_ROWS { list = list.child(div().px_3().py_1().text_color(c("dim")).child(tf("gpui.b.files.more", &[("n", (rows.len() - MAX_ROWS).into())]))); }
-    if vis.is_empty() { list = list.child(div().px_3().py_2().text_color(c("dim")).child(if files["ready"] == false { trs("Loading…") } else if !files["error"].as_str().unwrap_or("").is_empty() { trs(files["error"].as_str().unwrap_or("")) } else if rows.is_empty() { trs("Empty folder. Drop files here to upload.") } else { trs("Nothing matches") })); }
     list = list.on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| { this.m("files_drop", json!({"paths": paths.paths().iter().map(|p| p.display().to_string()).collect::<Vec<_>>()})); act(this, Do::Upload(paths.paths().to_vec()), None, cx) }));
     let list = if standalone { super::viewer::main_body(list) } else { list };
-    col = col.child(div().flex_1().min_h_0().relative().flex().flex_col().child(list).child(super::scrollbar::bar("files-list", super::scrollbar::Src::Handle(ui.scroll.clone()), light)));
-    if let Some((i, pos)) = ui.menu {
-        if let Some(r) = vis.get(i).and_then(|&k| rows.get(k)) {
-            let items = menu_items(r);
-            let menu = div().id("fm-menu").occlude().min_w(px(150.)).py_1().border_1().border_color(c("line")).bg(c("view")).shadow_md().text_size(crate::scale::tpx(12.))
-                .on_mouse_down_out(cx.listener(|this, _, _, cx| { this.screens.files.menu = None; cx.notify(); }))
-                .children(items.into_iter().map(|(id, label)| div().id(SharedString::from(format!("fm-menu-{id}"))).px_3().py_1().cursor_pointer().hover(|s| s.bg(c("raise"))).text_color(c(if id == "delete" { "bad" } else { "text" })).child(trs(label))
-                    .on_click(cx.listener(move |this, _, w, cx| { let d = match id { "open" => Do::Open(i), "download" => Do::Download(i), "rename" => Do::Rename(i), "copy" => Do::Copy(i), _ => Do::Delete(i) }; act(this, d, Some(w), cx) }))));
-            col = col.child(deferred(anchored().position(pos).snap_to_window_with_margin(px(8.)).child(menu)).with_priority(2));
-        }
+    let sb_handle = ui.scroll.0.borrow().base_handle.clone();
+    col = col.child(div().flex_1().min_h_0().relative().flex().flex_col().child(list).child(super::scrollbar::bar("files-list", super::scrollbar::Src::Handle(sb_handle), light)));
+    if let Some((i, pos, items)) = menu_row {
+        let menu = div().id("fm-menu").occlude().min_w(px(150.)).py_1().border_1().border_color(c("line")).bg(c("view")).shadow_md().text_size(crate::scale::tpx(12.))
+            .on_mouse_down_out(cx.listener(|this, _, _, cx| { this.screens.files.menu = None; cx.notify(); }))
+            .children(items.into_iter().map(|(id, label)| div().id(SharedString::from(format!("fm-menu-{id}"))).px_3().py_1().cursor_pointer().hover(|s| s.bg(c("raise"))).text_color(c(if id == "delete" { "bad" } else { "text" })).child(trs(label))
+                .on_click(cx.listener(move |this, _, w, cx| { let d = match id { "open" => Do::Open(i), "download" => Do::Download(i), "rename" => Do::Rename(i), "copy" => Do::Copy(i), _ => Do::Delete(i) }; act(this, d, Some(w), cx) }))));
+        col = col.child(deferred(anchored().position(pos).snap_to_window_with_margin(px(8.)).child(menu)).with_priority(2));
     }
     col.into_any_element()
 }

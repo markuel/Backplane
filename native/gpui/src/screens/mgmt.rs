@@ -7,7 +7,7 @@
 use crate::{hub::Command, i18n::trs, screens::settings::Secret, theme, Backplane};
 use gpui::{prelude::*, *};
 use serde_json::{json, Value};
-use std::{collections::HashMap, time::{Duration, Instant}};
+use std::{collections::HashMap, sync::{Arc, OnceLock}, time::{Duration, Instant}};
 
 /// A panel's client side: drawn from the hub's `mgmt.<id>.<digest>` value (`data`; Null until it arrives).
 pub struct View { pub id: &'static str, pub body: fn(&mut Backplane, &Value, bool, &mut Context<Backplane>) -> AnyElement }
@@ -33,8 +33,8 @@ pub struct Mgmt {
     // including filtered lists. A subsequent render of the dock has its own state.
     pub review_snapshot: Option<(&'static str, String)>,
     panel_placeholder: Option<(&'static str, String)>,
-    /// every `mgmt.*` info the hub published, by key (JSON values)
-    pub infos: HashMap<String, Value>,
+    /// every `mgmt.*` info the hub published, by key (shared `Arc<Value>` so readers avoid deep-cloning large payloads)
+    pub infos: HashMap<String, Arc<Value>>,
     /// the project shown and its digest (from `mgmt.watch`'s answer); the project last asked about and its request tag
     pub project: String, pub digest: String, asked: String, watch_tag: u64,
     /// the state a press asked for, until the hub's says the same (at most 2 s)
@@ -89,7 +89,7 @@ pub fn caught_up(hub: &Value, want: &Value) -> bool { hub["open"] == want["open"
 /// cost (screens/viewer.rs `with_panel`), so opening BOM, Checks or Fab does not squeeze the board to a strip.
 pub fn side_room(thread: &Value, m: &Mgmt) -> f32 {
     if project_for(thread).is_none() { return 0. }
-    let st = m.peek();
+    let st = m.peek_ref();
     if st["panels"].as_array().map_or(true, |p| p.is_empty()) || st["open"].as_str().map_or(true, str::is_empty) || st["side"] == "bottom" { return 0. }
     m.live.unwrap_or(st["size"].as_f64().unwrap_or(400.) as f32).max(MIN)
 }
@@ -103,34 +103,47 @@ pub fn badge(data: &Value) -> Option<(String, &'static str)> {
     (n > 0).then(|| (if n > 99 { "99+".to_string() } else { n.to_string() }, if data["badge"]["tone"] == "bad" { "bad" } else { "warn" }))
 }
 
+fn null_arc() -> &'static Arc<Value> {
+    static NULL: OnceLock<Arc<Value>> = OnceLock::new();
+    NULL.get_or_init(|| Arc::new(Value::Null))
+}
+
 impl Mgmt {
     pub fn info(&mut self, key: &str, text: &str) -> bool {
         if text.is_empty() { return self.infos.remove(key).is_some() }
         let v: Value = serde_json::from_str(text).unwrap_or(Value::Null);
-        if self.infos.get(key) == Some(&v) { return false }
-        self.infos.insert(key.to_string(), v); true
+        if self.infos.get(key).is_some_and(|old| **old == v) { return false }
+        self.infos.insert(key.to_string(), Arc::new(v)); true
     }
+    /// Borrow the hub's state for the shown project (`Value::Null` until it answered).
+    pub fn hub_state_ref(&self) -> &Value { self.infos.get(&format!("mgmt.state.{}", self.digest)).map(Arc::as_ref).unwrap_or(&Value::Null) }
     /// The hub's state for the shown project (Null until it answered).
-    pub fn hub_state(&self) -> Value { self.infos.get(&format!("mgmt.state.{}", self.digest)).cloned().unwrap_or(Value::Null) }
-    /// The state drawn: what a press asked for while the hub has not caught up, else the hub's.
-    pub fn peek(&self) -> Value {
-        let hub = self.hub_state();
-        match &self.pending { Some((want, at)) if !caught_up(&hub, want) && at.elapsed() < Duration::from_secs(2) => want.clone(), _ => hub }
+    pub fn hub_state(&self) -> Value { self.hub_state_ref().clone() }
+    /// Borrow the state drawn: what a press asked for while the hub has not caught up, else the hub's.
+    pub fn peek_ref(&self) -> &Value {
+        let hub = self.hub_state_ref();
+        match &self.pending { Some((want, at)) if !caught_up(hub, want) && at.elapsed() < Duration::from_secs(2) => want, _ => hub }
     }
+    /// The state drawn: what a press asked for while the hub has not caught up, else the hub's.
+    pub fn peek(&self) -> Value { self.peek_ref().clone() }
     pub fn state(&mut self) -> Value {
         let hub = self.hub_state();
         if let Some((want, at)) = &self.pending { if !caught_up(&hub, want) && at.elapsed() < Duration::from_secs(2) { return want.clone() } }
         self.pending = None; hub
     }
-    pub fn data(&self, id: &str) -> Value { self.infos.get(&format!("mgmt.{id}.{}", self.digest)).cloned().unwrap_or(Value::Null) }
+    /// O(1) shared handle to a panel's payload (`Arc<Value::Null>` when absent).
+    pub fn data_arc(&self, id: &str) -> Arc<Value> { self.infos.get(&format!("mgmt.{id}.{}", self.digest)).cloned().unwrap_or_else(|| null_arc().clone()) }
+    /// Zero-clone reference to a panel's payload (`&Value::Null` when absent).
+    pub fn data_ref(&self, id: &str) -> &Value { self.infos.get(&format!("mgmt.{id}.{}", self.digest)).map(Arc::as_ref).unwrap_or(&Value::Null) }
+    pub fn data(&self, id: &str) -> Value { self.data_ref(id).clone() }
     /// Apply a `mgmt.watch` reply only if its tag matches the latest request (drops stale replies from earlier board switches).
     pub fn apply_watch_reply(&mut self, id: u64, reply: &Value) -> bool {
         if self.watch_tag == 0 || id != self.watch_tag { return false }
         let r = if reply["result"].is_object() { &reply["result"] } else { reply };
         if reply["ok"] == false { self.error = crate::hub::rpc_error(reply); }
         if let Some(d) = r["digest"].as_str() { self.digest = d.to_string(); self.project = r["project"].as_str().unwrap_or(&self.asked).to_string(); }
-        if let (Some(d), true) = (r["digest"].as_str(), r["state"].is_object()) { self.infos.entry(format!("mgmt.state.{d}")).or_insert(r["state"].clone()); }
-        if let (Some(d), Some(data)) = (r["digest"].as_str(), r["data"].as_object()) { for (id, v) in data { self.infos.entry(format!("mgmt.{id}.{d}")).or_insert(v.clone()); } }
+        if let (Some(d), true) = (r["digest"].as_str(), r["state"].is_object()) { self.infos.entry(format!("mgmt.state.{d}")).or_insert_with(|| Arc::new(r["state"].clone())); }
+        if let (Some(d), Some(data)) = (r["digest"].as_str(), r["data"].as_object()) { for (id, v) in data { self.infos.entry(format!("mgmt.{id}.{d}")).or_insert_with(|| Arc::new(v.clone())); } }
         true
     }
 }
@@ -278,7 +291,7 @@ fn shared_panel(app: &mut Backplane, id: &str, scope: &Value, location: PanelLoc
                 .children(super::timeline::blocks(cx, &app.screens.reg, light, &parsed, "comparison-bom")).into_any_element()
         }
     } else {
-        let data = app.screens.mgmt.data(id);
+        let data = app.screens.mgmt.data_arc(id);
         if id == "checks" { super::mgmt_checks::body(app, &data, light, cx) }
         else { super::mgmt_bom::panel(app, &data, matches!(location, PanelLocation::Dock { bottom: true }), light, cx) }
     };
@@ -320,12 +333,12 @@ pub fn host(app: &mut Backplane, page: AnyElement, window: &mut Window, cx: &mut
         strip = crate::ui::with_rect(strip.w_full().min_w_0().overflow_hidden().mt(px(3.)), || "design-strip".into());
     }
     for (id, label) in &panels {
-        let on = *id == open; let data = app.screens.mgmt.data(id); let idc = id.clone();
+        let on = *id == open; let tab_badge = badge(app.screens.mgmt.data_ref(id)); let idc = id.clone();
         let tab = crate::ui::with_rect(div().id(SharedString::from(format!("mgmt-tab-{id}"))), { let id = id.clone(); move || format!("mgmt:{id}") })
             .h_full().px_2().flex().items_center().gap_1().cursor_pointer().text_color(c(if on { "text" } else { "dim" })).hover(|s| s.bg(c("raise")))
             .when(on, |d| d.border_t_2().border_color(c("accent")))
             .child(trs(label))
-            .children(badge(&data).map(|(n, tone)| div().px(px(4.)).h(px(14.)).flex().items_center().text_size(crate::scale::tpx(10.)).text_color(c(tone)).border_1().border_color(c(tone)).child(n)))
+            .children(tab_badge.map(|(n, tone)| div().px(px(4.)).h(px(14.)).flex().items_center().text_size(crate::scale::tpx(10.)).text_color(c(tone)).border_1().border_color(c(tone)).child(n)))
             // on the press, as the editor's own tabs beside it (kicad_pane.rs strip): the panel is there as the button goes down, not a
             // click's length later (~50-100 ms of a person's click, all of the 100-145 ms real_use read for a panel opened by its tab)
             .on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| { cx.stop_propagation(); toggle(this, &idc, cx) }));
@@ -343,7 +356,7 @@ pub fn host(app: &mut Backplane, page: AnyElement, window: &mut Window, cx: &mut
     let page = div().flex_1().min_w_0().min_h_0().relative().overflow_hidden().child(page);
     if open.is_empty() { return div().size_full().flex().flex_col().child(page).child(strip).into_any_element() }
     // the panel: its view drawn from the hub's data, or nothing yet
-    let data = app.screens.mgmt.data(&open);
+    let data = app.screens.mgmt.data_arc(&open);
     let vp = window.viewport_size();
     let asked = app.screens.mgmt.live.unwrap_or(st["size"].as_f64().unwrap_or(400.) as f32);
     // at the side the pane has grown for the panel (viewer::pane_px, the same sum the pane's frame is made with)

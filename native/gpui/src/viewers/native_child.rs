@@ -282,7 +282,18 @@ mod imp {
         g.is_some().then_some(g)
     }
     fn root(c: &RustConnection) -> Option<Window> { c.setup().roots.get(SCREEN.load(std::sync::atomic::Ordering::Relaxed)).map(|s| s.root) }
-    fn atom(c: &RustConnection, n: &str) -> u32 { c.intern_atom(false, n.as_bytes()).ok().and_then(|r| r.reply().ok()).map_or(0, |r| r.atom) }
+    fn atom(c: &RustConnection, n: &str) -> u32 {
+        static ATOMS: OnceLock<Mutex<std::collections::HashMap<String, u32>>> = OnceLock::new();
+        let cache = ATOMS.get_or_init(Default::default);
+        if let Some(&a) = cache.lock().unwrap().get(n) {
+            return a;
+        }
+        let a = c.intern_atom(false, n.as_bytes()).ok().and_then(|r| r.reply().ok()).map_or(0, |r| r.atom);
+        if a != 0 {
+            cache.lock().unwrap().insert(n.to_string(), a);
+        }
+        a
+    }
     fn prop32(c: &RustConnection, w: Window, p: u32, t: impl Into<u32>) -> Vec<u32> {
         c.get_property(false, w, p, t.into(), 0, 64).ok().and_then(|r| r.reply().ok()).and_then(|r| r.value32().map(|v| v.collect())).unwrap_or_default()
     }
