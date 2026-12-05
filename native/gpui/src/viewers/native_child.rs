@@ -168,6 +168,14 @@ pub fn floating_dialog(style: u32, class: &str) -> bool {
     !matches!(class, "#32768" | "tooltips_class32") // i18n-ok: Win32 window class names
 }
 
+/// Windows: whether a visible top-level window of SolidCraft's is its primary window to reparent into
+/// Backplane's container (non-child, unowned, real size, and not a Win32 menu/tooltip/IME helper).
+pub fn adoptable_top_window(style: u32, owned: bool, class: &str, w: i32, h: i32) -> bool {
+    const WS_CHILD: u32 = 0x4000_0000;
+    if style & WS_CHILD != 0 || owned || w < 100 || h < 100 { return false }
+    !matches!(class, "#32768" | "tooltips_class32" | "IME" | "MSCTFIME UI" | "Auto-Suggest Dropdown") // i18n-ok: Win32 window class names
+}
+
 /// Windows (#1801): what `dialogs()` should do with a visible floating dialog of KiCad's, given its `GW_OWNER` chain.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DialogOwnerAction {
@@ -607,6 +615,9 @@ mod imp {
         }
         out
     }
+
+    /// Adopt a generic top-level window (SolidCraft) into `container` on X11.
+    pub fn adopt_window(pid: u32, container: u64, toplevel: u64) -> Vec<u64> { adopt(pid, container, toplevel) }
 
     /// Stock KiCad, in two steps a tick apart: every new top-level frame of `pid` is first withdrawn from the window manager (unmapped, and a
     /// synthetic UnmapNotify to the root as ICCCM 4.1.4 asks, so a tiling one gives its space back); once the window manager has let go of it
@@ -1495,11 +1506,13 @@ mod imp {
             },
             WindowsAndMessaging::{
                 GetCursorPos, GetSystemMetrics, LoadCursorW, RegisterClassExW, GA_PARENT, GA_ROOT, GUITHREADINFO, GWLP_HWNDPARENT,
-                GWL_STYLE, GW_CHILD, GW_OWNER, IDC_ARROW, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN,
-                SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOSIZE,
+                GWL_EXSTYLE, GWL_STYLE, GW_CHILD, GW_OWNER, IDC_ARROW, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN,
+                SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SWP_ASYNCWINDOWPOS, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOSIZE,
                 SWP_NOZORDER, SW_HIDE, SW_SHOWNA, WM_ACTIVATE, WM_APP, WM_HOTKEY, WM_LBUTTONDOWN, WM_MBUTTONDOWN,
                 WM_MOUSEACTIVATE, WM_PARENTNOTIFY, WM_RBUTTONDOWN, WNDCLASSEXW,
-                WS_CHILD, WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP,
+                WS_BORDER, WS_CAPTION, WS_CHILD, WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_DLGFRAME, WS_EX_APPWINDOW,
+                WS_EX_CLIENTEDGE, WS_EX_DLGMODALFRAME, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_WINDOWEDGE,
+                WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU, WS_THICKFRAME,
             },
         },
     };
@@ -2086,8 +2099,58 @@ mod imp {
         }
     }
 
-    /// Stock cross-process top-level adoption is never used on Windows (fork only).
+    /// Stock cross-process top-level adoption is never used for KiCad on Windows (fork only).
     pub fn adopt(_pid: u32, _container: u64, _toplevel: u64) -> Vec<u64> { vec![] }
+
+    /// Reparent SolidCraft's primary top-level window for `pid` into `container` as a borderless `WS_CHILD` HWND.
+    /// Runs only while `container` has no adopted frame yet so subsequent file/modal dialogs stay floating for `dialogs()`.
+    pub fn adopt_window(pid: u32, container: u64, toplevel: u64) -> Vec<u64> {
+        if pid == 0 { return vec![] }
+        let c = hwnd(container);
+        let top = hwnd(toplevel);
+        if c.is_null() || unsafe { IsWindow(c) } == 0 || !frames(container).is_empty() { return vec![] }
+        struct Ctx { pid: u32, container: HWND, toplevel: HWND, found: Option<HWND> }
+        unsafe extern "system" fn cb(w: HWND, l: LPARAM) -> i32 {
+            let ctx = unsafe { &mut *(l as *mut Ctx) };
+            if w == ctx.toplevel || w == ctx.container { return 1 }
+            let mut wpid = 0u32;
+            unsafe { GetWindowThreadProcessId(w, &mut wpid); }
+            if wpid != ctx.pid || unsafe { IsWindowVisible(w) } == 0 { return 1 }
+            let st = unsafe { GetWindowLongPtrW(w, GWL_STYLE) } as u32;
+            let owned = !unsafe { GetWindow(w, GW_OWNER) }.is_null();
+            let mut cls = [0u16; 64];
+            let cn = unsafe { GetClassNameW(w, cls.as_mut_ptr(), cls.len() as i32) }.max(0) as usize;
+            let mut rc = RECT::default();
+            if unsafe { GetWindowRect(w, &mut rc) } == 0 { return 1 }
+            if super::adoptable_top_window(st, owned, &String::from_utf16_lossy(&cls[..cn]), rc.right - rc.left, rc.bottom - rc.top) {
+                ctx.found = Some(w);
+                return 0;
+            }
+            1
+        }
+        let mut ctx = Ctx { pid, container: c, toplevel: top, found: None };
+        unsafe { EnumWindows(Some(cb), &mut ctx as *mut Ctx as LPARAM); }
+        let Some(w) = ctx.found else { return vec![] };
+        unsafe {
+            ShowWindowAsync(w, SW_HIDE);
+            let old_st = GetWindowLongPtrW(w, GWL_STYLE) as u32;
+            let chrome = WS_POPUP | WS_CAPTION | WS_THICKFRAME | WS_MINIMIZEBOX | WS_MAXIMIZEBOX | WS_SYSMENU | WS_BORDER | WS_DLGFRAME;
+            let new_st = (old_st & !chrome) | WS_CHILD | WS_CLIPSIBLINGS | WS_CLIPCHILDREN;
+            SetWindowLongPtrW(w, GWL_STYLE, new_st as isize);
+            let old_ex = GetWindowLongPtrW(w, GWL_EXSTYLE) as u32;
+            let ex_chrome = WS_EX_APPWINDOW | WS_EX_WINDOWEDGE | WS_EX_CLIENTEDGE | WS_EX_DLGMODALFRAME;
+            SetWindowLongPtrW(w, GWL_EXSTYLE, (old_ex & !ex_chrome) as isize);
+            SetParent(w, c);
+            let mut cr = RECT::default();
+            let (cw, ch) = if GetWindowRect(c, &mut cr) != 0 {
+                ((cr.right - cr.left).max(1), (cr.bottom - cr.top).max(1))
+            } else {
+                (super::INIT_CONTAINER_W, super::INIT_CONTAINER_H)
+            };
+            placer::set_pos(id_of(w), 0, 0, 0, cw, ch, SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED | SWP_ASYNCWINDOWPOS, container);
+        }
+        vec![id_of(w)]
+    }
     /// The titles of KiCad's own dialogs on screen now (`floating_dialog`: captioned, non-child, visible top-levels of `pid`, not one parked
     /// off-screen), the one in front last. Windows has no X11 transient-for to read, and a runtime without `embed-dialog-events` posts no
     /// ET_DIALOG_OPENED: the pane tells the hub these (`editor.kicad.dialogs`), so a modal box (no GPU: "Could not use OpenGL, falling back
@@ -3026,6 +3089,7 @@ mod imp {
     pub fn destroy(_container: u64) {}
     pub fn release_holders(_container: Option<u64>) {}
     pub fn adopt(_pid: u32, _container: u64, _toplevel: u64) -> Vec<u64> { vec![] }
+    pub fn adopt_window(_pid: u32, _container: u64, _toplevel: u64) -> Vec<u64> { vec![] }
     pub fn dialogs(_pid: u32, _container: u64, _toplevel: u64) {}
     pub fn centre_dialogs(_pid: u32, _over: super::R) -> Vec<String> { vec![] }
     pub fn take_new_dialogs() -> Vec<u64> { vec![] }
@@ -3350,5 +3414,18 @@ mod tests {
         assert_eq!(q, vec![(100, Ev::Escape)]);
         assert_eq!(take_events_for(&mut q, 10, 100), vec![Ev::Escape]);
         assert!(q.is_empty());
+    }
+
+    #[test]
+    fn adoptable_top_window_filters_non_primary_win32_windows() {
+        const WS_CHILD: u32 = 0x4000_0000;
+        const WS_OVERLAPPEDWINDOW: u32 = 0x00CF_0000;
+        assert!(adoptable_top_window(WS_OVERLAPPEDWINDOW, false, "Window Class", 1280, 720)); // i18n-ok: test window class
+        assert!(!adoptable_top_window(WS_OVERLAPPEDWINDOW | WS_CHILD, false, "Window Class", 1280, 720)); // i18n-ok: test window class
+        assert!(!adoptable_top_window(WS_OVERLAPPEDWINDOW, true, "Window Class", 800, 600)); // i18n-ok: test window class
+        assert!(!adoptable_top_window(WS_OVERLAPPEDWINDOW, false, "#32768", 200, 200)); // i18n-ok: Win32 class
+        assert!(!adoptable_top_window(WS_OVERLAPPEDWINDOW, false, "tooltips_class32", 200, 200)); // i18n-ok: Win32 class
+        assert!(!adoptable_top_window(WS_OVERLAPPEDWINDOW, false, "IME", 200, 200)); // i18n-ok: Win32 class
+        assert!(!adoptable_top_window(WS_OVERLAPPEDWINDOW, false, "Window Class", 50, 50)); // i18n-ok: test window class
     }
 }

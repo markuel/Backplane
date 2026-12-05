@@ -41,7 +41,7 @@ pub fn mech_gui(fc: &str) -> String {
 pub const SOLIDCRAFT: &str = "<backplane_solidcraft>\nSolidCraft is this machine's parametric CAD editor and the desktop's 3D pane: `.sc` designs and STEP, IGES, STL, 3MF, OBJ and GLB files open in it (`viewer_show`).\nModel and edit parts with the backplane tools `solidcraft_*` (SolidCraft's own MCP tools, run and supervised by Backplane) and follow the bundled `solidcraft-cad` skill: read it before the first call. Keep each part as `mech/<part>.sc` and export `mech/<part>.step`. When SolidCraft is open in the person's pane, the tools act on the design in that window.\nUse FreeCAD only for what needs it (an existing `.FCStd` or FreeCAD script).\n</backplane_solidcraft>";
 /// SolidCraft is not installed here: where the person installs it (one click, Backplane's own pinned copy).
 pub const SOLIDCRAFT_MISSING: &str = "<backplane_solidcraft>\nSolidCraft, Backplane's CAD editor and desktop 3D pane (`.sc`, STEP, STL, 3MF), is not installed on this machine, so the `solidcraft_*` modelling tools answer with an error. For a task that needs it, tell the person and offer this link on its own line:\n[Open Settings › CAD](backplane://settings/cad)\nOpening a CAD file in the viewer offers the same install.\n</backplane_solidcraft>";
-/// Prompt.mech
+/// Prompt.mech: FreeCAD-first fallback when SolidCraft is absent; SolidCraft-first when SolidCraft is installed.
 pub fn mech(fc: &str, render: &str) -> String {
     let setup = if fc.is_empty() {
         "For tasks that require FreeCAD, tell the person it is missing and offer this link on its own line:\n[Open Settings › CAD](backplane://settings/cad)".to_string()
@@ -50,6 +50,16 @@ pub fn mech(fc: &str, render: &str) -> String {
     };
     let renderer = if render.is_empty() { String::new() } else { format!(" Optional renderer: `{render}` with `--render`.") };
     format!("<backplane_mechanical>\nFor mechanical work, use FreeCAD in `mech/` and follow the bundled `freecad` skill.\nShow the saved STEP with `viewer_show` (kind `mech`), or render PNG views for your own inspection with `viewer_render`.{renderer}\n{setup}\n</backplane_mechanical>")
+}
+fn mech_for(fc: &str, render: &str, solidcraft: &str) -> String {
+    if solidcraft != "ok" { return mech(fc, render) }
+    let renderer = if render.is_empty() { String::new() } else { format!(" Optional renderer: `{render}` with `--render`.") };
+    let legacy = if fc.is_empty() {
+        String::new()
+    } else {
+        format!("\nLegacy FreeCAD (only for existing `.FCStd` or FreeCAD scripts): GUI `{}`; console `{fc}`.", mech_gui(fc))
+    };
+    format!("<backplane_mechanical>\nFor mechanical work, use SolidCraft in `mech/` (`solidcraft_*` tools — or `solidcraft_call`/`solidcraft_status` before `mech/` exists) and follow the bundled `solidcraft-cad` skill; do not fall back to FreeCAD unless editing an existing `.FCStd` or FreeCAD script.\nShow the saved `.sc` or `.step` with `viewer_show` (kind `mech`), or inspect renders with `solidcraft_look` / `viewer_render`.{renderer}{legacy}\n</backplane_mechanical>")
 }
 
 pub fn min_version() -> &'static str { "10.99.0-bp.4" }
@@ -185,7 +195,7 @@ pub fn build(e: &PromptEnv) -> String {
 
     let mut blocks = vec![runtime("Backplane"), T::PROMPT_USER_INPUT.into()];
     if has_kicad { blocks.push(T::PROMPT_BOARD[0].into()); }
-    blocks.push(mech(&e.fc, &e.render));
+    blocks.push(mech_for(&e.fc, &e.render, e.solidcraft));
     match e.solidcraft { "ok" => blocks.push(SOLIDCRAFT.into()), "missing" => blocks.push(SOLIDCRAFT_MISSING.into()), _ => {} }
     if has_kicad { blocks.push(kicad(&e.kicad, e.kicad_ipc)); }
     if alt {
@@ -327,6 +337,9 @@ pub(crate) mod tests {
         e.solidcraft = "missing"; let s = build(&e); assert!(s.contains("not installed on this machine") && s.contains("backplane://settings/cad"), "{s}");
         e.solidcraft = "ok"; let s = build(&e);
         assert!(s.contains("<backplane_solidcraft>") && s.contains("`solidcraft-cad` skill") && s.find("<backplane_mechanical>") < s.find("<backplane_solidcraft>"), "{s}");
+        assert!(s.contains("do not fall back to FreeCAD") && s.contains("Legacy FreeCAD"), "{s}");
+        e.fc.clear(); let s_win = build(&e);
+        assert!(s_win.contains("use SolidCraft in `mech/`") && !s_win.contains("use FreeCAD in `mech/`") && !s_win.contains("For tasks that require FreeCAD"), "{s_win}");
     }
     #[test] fn the_bundled_skills_are_named_with_their_files() {
         let mut e = gold_env(); e.skills = vec![("sendcutsend".into(), "Design parts for SendCutSend.".into(), "/h/bundled/skills/sendcutsend/SKILL.md".into())];
